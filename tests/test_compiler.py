@@ -300,3 +300,24 @@ def test_hidden_wording_edge_cases() -> None:
             {"fact": "counterparty.first_seen_days", "op": "lte", "value": 3},
         ]
     }
+
+
+def test_beneficiary_entry_mode_and_plain_enum_lists() -> None:
+    r = compile_rule_text(_rule(
+        "If all of these: "
+        'the saved payee\'s bank is "DBBL", '
+        "the account saved as a payee is not equal to \"A-1\", "
+        "how the card was used is ONLINE, "
+        "the reset method is \"CALL_CENTER\", "
+        "and the customer's segment is one of elderly customers, students, "
+        "then hold it for the analysts as mule activity, and keep checking the rest."
+    ))
+    assert r.when == {
+        "all": [
+            {"fact": "event.beneficiary.bank", "op": "eq", "value": "DBBL"},
+            {"fact": "event.beneficiary.account_id", "op": "neq", "value": "A-1"},
+            {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"},
+            {"fact": "event.method", "op": "eq", "value": "CALL_CENTER"},
+            {"fact": "event.customer.segment", "op": "in", "value": ["ELDERLY", "STUDENT"]},
+        ]
+    }

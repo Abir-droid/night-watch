@@ -226,7 +226,9 @@ def _protect_intra_leaf(s: str) -> tuple[str, dict[str, str]]:
         r")"
     )
     plain_enum_alt = (
-        r"elderly\s+customers?|expat\s+family|point\s+of\s+sale|60\s+or\s+(?:more|older)|"
+        r"elderly\s+customers?|expat\s+family|students?|salaried(?:\s+customers?)?|"
+        r"business(?:\s+customers?)?|general(?:\s+customers?)?|"
+        r"online|point\s+of\s+sale|60\s+or\s+(?:more|older)|"
         r"device\s+changes?|sim\s+swaps?|password\s+resets?|beneficiary\s+adds?|"
         r"mfs\s+cash-?outs?|card\s+payments?|bill\s+payments?|salary\s+credits?|"
         r"incoming\s+remittances?|analyst\s+verdicts?"
@@ -487,16 +489,18 @@ def _parse_typed_value(raw: str, strings: list[str]) -> Any:
         "rtgs": "RTGS", "npsb": "NPSB", "beftn": "BEFTN", "internal": "INTERNAL",
         "online": "ONLINE", "pos": "POS", "point of sale": "POS",
         "fraud": "FRAUD", "legit": "LEGIT",
-        "student": "STUDENT", "salaried": "SALARIED", "business": "BUSINESS",
+        "student": "STUDENT", "students": "STUDENT",
+        "salaried": "SALARIED", "salaried customer": "SALARIED", "salaried customers": "SALARIED",
+        "business": "BUSINESS", "business customer": "BUSINESS", "business customers": "BUSINESS",
         "elderly": "ELDERLY", "elderly customer": "ELDERLY", "elderly customers": "ELDERLY",
         "expat_family": "EXPAT_FAMILY", "expat family": "EXPAT_FAMILY",
-        "general": "GENERAL",
-        "18-25": "18-25", "26-35": "26-35", "36-45": "36-45", "46-59": "46-59", "60+": "60+",
+        "general": "GENERAL", "general customer": "GENERAL", "general customers": "GENERAL",
         "login": "LOGIN", "device change": "DEVICE_CHANGE", "sim swap": "SIM_SWAP",
         "password reset": "PASSWORD_RESET", "beneficiary add": "BENEFICIARY_ADD",
         "transfer": "TRANSFER", "mfs cash-out": "MFS_CASHOUT", "card payment": "CARD_TXN",
         "bill payment": "BILL_PAY", "salary credit": "SALARY_CREDIT",
         "incoming remittance": "REMITTANCE_IN", "analyst verdict": "ANALYST_VERDICT",
+        "18-25": "18-25", "26-35": "26-35", "36-45": "36-45", "46-59": "46-59", "60+": "60+",
     }
     if low in enum_map:
         return enum_map[low]
@@ -537,19 +541,20 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
     ))
 
     # 1. "minutes since ..." features & built-in
-    if "beneficiary" in s and ("minute" in s or "added" in s):
+    if "beneficiary" in s and ("minute" in s or "ago" in s or "since" in s):
         return "counterparty.mins_since_beneficiary_add"
     if "sim" in s and ("swap" in s or "replaced" in s) and ("minute" in s or "ago" in s or "since" in s):
         return "f.mins_since_sim_swap"
     if ("device" in s and ("change" in s or "changed" in s or "moved" in s)) and ("minute" in s or "ago" in s or "since" in s):
         return "f.mins_since_device_change"
-    if "password" in s and "reset" in s:
+    if ("password" in s and "reset" in s) or "reset method" in s or ("method" in s and "reset" in s):
         if "method" in s or "how" in s:
             return "f.last_reset_method" if ("latest" in s or "last" in s or "earlier" in s or "recent" in s) else "event.method"
         if "minute" in s or "ago" in s or "since" in s:
             return "f.mins_since_reset"
     if "minute" in s and ("since" in s or "ago" in s):
-        if "failed" in s and ("login" in s or "log in" in s or "logging in" in s):
+        is_fail_login = ("failed" in s or "unsuccessful" in s or "did not succeed" in s or "did not work" in s or "equals false" in s)
+        if is_fail_login and ("login" in s or "log in" in s or "logging in" in s):
             return "f.mins_since_fail"
         if "login" in s or "log in" in s or "logged in" in s or "logging in" in s:
             return "f.mins_since_login"
@@ -606,7 +611,8 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "__unknown__"
 
         # Counts
-        if "failed" in s and ("login" in s or "log in" in s):
+        is_fail_login = ("failed" in s or "unsuccessful" in s or "did not succeed" in s or "did not work" in s or "equals false" in s)
+        if is_fail_login and ("login" in s or "log in" in s or "logging in" in s):
             if "same device" in s:
                 return "f.dev_fail_30m" if win == 30 else "__unknown__"
             if win == 25:
@@ -631,15 +637,15 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
                 return "f.card_30m"
             return "__unknown__"
 
+        if "device" in s and "10000" in s:
+            return "f.dev_big_60m" if win == 60 else "__unknown__"
+
         if ("mfs cash-out" in s or "cash-out" in s or "cashout" in s or "cash out" in s) and "outgoing" not in s and "same device" not in s:
             if "same customer" in s:
                 return "f.cash_count_60m" if win == 60 else "__unknown__"
             if "same account" in s:
                 return "f.cashouts_10m" if win == 10 else "__unknown__"
             return "__unknown__"
-
-        if "same device" in s and "10000" in s:
-            return "f.dev_big_60m" if win == 60 else "__unknown__"
 
         if "outgoing" in s or ("transfer" in s and "mfs" in s and "card" in s and "bill" in s):
             if win == 60:
@@ -707,6 +713,13 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "event.geo"
     if "first paid" in s or "first_seen" in s:
         return "event.counterparty.first_seen"
+    if "beneficiary" in s or "saved payee" in s or "saved as a payee" in s:
+        if "bank" in s:
+            return "event.beneficiary.bank"
+        if "name" in s:
+            return "event.beneficiary.name"
+        if "account" in s:
+            return "event.beneficiary.account_id"
     if "payee" in s or "counterparty" in s:
         if "bank" in s:
             return "event.counterparty.bank"
@@ -714,15 +727,10 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "event.counterparty.name"
         if "account" in s:
             return "event.counterparty.account_id"
-    if "beneficiary" in s or "saved payee" in s:
-        if "bank" in s:
-            return "event.beneficiary.bank"
-        if "name" in s:
-            return "event.beneficiary.name"
-        if "account" in s:
-            return "event.beneficiary.account_id"
     if "agent" in s:
         return "event.agent_id"
+    if "entry mode" in s or "how the card was used" in s:
+        return "event.entry_mode"
     if "card" in s:
         return "event.card_id"
     if "merchant" in s:
@@ -731,8 +739,6 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         if "country" in s:
             return "event.merchant.country"
         return "event.merchant.id"
-    if "entry mode" in s or "how the card was used" in s:
-        return "event.entry_mode"
     if "biller" in s or "kind of bill" in s or "type of bill" in s:
         return "event.biller_category"
     if "source country" in s or "remittance came from" in s:
@@ -929,8 +935,9 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
     if "login succeeded" in low or "login worked" in low:
         return {"fact": "event.success", "op": "eq", "value": True}
 
-    # Generic "<fact> is/was <value>"
-    m = re.match(r"^(.*?)\s+(?:is|was)\s+(.*)$", s, re.I)
+    # Generic "<fact> is/was <value>" (greedy LHS so subjects containing "was", like
+    # "how the card was used" or "where this event was made", split on the final verb)
+    m = re.match(r"^(.*)\s+(?:is|was)\s+(.*)$", s, re.I)
     if m:
         lhs, rhs = m.group(1), m.group(2)
         fact = _resolve_fact(lhs, strings, parens)
