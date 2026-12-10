@@ -360,3 +360,70 @@ def test_compilation_failed_422_semantics() -> None:
             assert r2.json()["reason_codes"] == ["MULE_ACTIVITY"]
 
     _run(execute())
+
+
+def test_features_computation_and_windows() -> None:
+    rules = [
+        {
+            "id": "R-FEAT",
+            "priority": 10,
+            "enabled": True,
+            "text": (
+                "If all of these: "
+                "full minutes since the customer last added this payee as a beneficiary is 10 or less, "
+                "how many days ago the customer first paid this payee is 5 or less, "
+                "the number of different sender accounts among the earlier transfers of the same payee account in the 15 minutes before this event current event also counts is 2 or more, "
+                "the sum of amounts over earlier transfers, MFS cash-outs, card payments or bill payments of the same account in the 30 minutes before this event including this one is 3000 or more, "
+                "the hour in Dhaka is 22 or more, "
+                "the amount as a percentage of the customer's average monthly outgoing is 10 or more, "
+                "and the transfer was made from the customer's home city, "
+                "then hold it for the analysts as mule activity, and don't check any further rules."
+            ),
+        },
+        {
+            "id": "R-DISABLED",
+            "priority": 20,
+            "enabled": False,
+            "text": "If the available balance is less than 100, then decline it as card testing, and don't check any further rules.",
+        },
+    ]
+
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            await c.post("/decide", json=_start_event("S-FEAT", rules=rules, hold_cap=5))
+
+            # seq=2: BENEFICIARY_ADD at 22:00:00
+            b2 = {
+                "session_id": "S-FEAT",
+                "seq": 2,
+                "type": "BENEFICIARY_ADD",
+                "ts": "2026-12-10T22:00:00+06:00",
+                "received_at": "2026-12-10T22:00:00+06:00",
+                "customer": _cust("C-1"),
+                "beneficiary": {"account_id": "X-77", "bank": "EBL", "name": "B"},
+            }
+            assert (await c.post("/decide", json=b2)).status_code == 200
+
+            # seq=3: A-2 sends 1000 to X-77 at 22:02:00
+            r3 = await c.post("/decide", json=_transfer("S-FEAT", 3, ts="2026-12-10T22:02:00+06:00", account_id="A-2", cid="C-2", amount=1000, cp_acc="X-77"))
+            assert r3.status_code == 200
+            assert r3.json()["decision"] == "APPROVE"
+
+            # seq=4: A-1 sends 3000 to X-77 at 22:05:30 (5 full mins since beneficiary add, 5 days since 2026-12-05, 2 senders in 15m inc)
+            r4 = await c.post("/decide", json=_transfer("S-FEAT", 4, ts="2026-12-10T22:05:30+06:00", account_id="A-1", cid="C-1", amount=3000, cp_acc="X-77", first_seen="2026-12-05"))
+            b4 = r4.json()
+            assert b4["decision"] == "HOLD"
+            assert b4["facts"] == {
+                "counterparty.first_seen_days": 5,
+                "counterparty.mins_since_beneficiary_add": 5,
+                "f.out_sum_30m_inc": 3000,
+                "f.senders_15m": 2,
+                "txn.amount_pct_of_monthly_avg": 15,
+                "txn.geo_is_home": True,
+                "txn.hour": 22,
+            }
+            # Disabled rule's account.balance MUST NOT be in facts!
+            assert "account.balance" not in b4["facts"]
+
+    _run(execute())
