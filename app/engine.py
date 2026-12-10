@@ -38,7 +38,9 @@ def _reject_json_constant(arg: str) -> Any:
 
 
 def canonical_payload(obj: dict[str, Any]) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    # A duplicate delivery may have a different received_at timestamp
+    normalized = {k: v for k, v in obj.items() if k != "received_at"}
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 @dataclass
@@ -465,7 +467,7 @@ class NightWatchEngine:
 
             reasons: list[str] = []
             for r in matched_list:
-                if r.reason != "NONE" and r.reason not in reasons:
+                if r.decision == decision and r.reason != "NONE" and r.reason not in reasons:
                     reasons.append(r.reason)
             reason_codes = reasons if reasons else ["NONE"]
 

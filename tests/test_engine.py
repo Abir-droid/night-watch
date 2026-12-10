@@ -198,6 +198,13 @@ def test_gap_timeout_stale_seq_idempotency_and_payload_mismatch() -> None:
             assert r3_dup.status_code == 200
             assert r3_dup.json() == r3.json()
 
+            # Duplicate with different received_at must STILL return original cached response
+            ev3_diff_recv = dict(ev3)
+            ev3_diff_recv["received_at"] = "2026-12-10T22:09:45+06:00"
+            r3_dup_recv = await c.post("/decide", json=ev3_diff_recv)
+            assert r3_dup_recv.status_code == 200
+            assert r3_dup_recv.json() == r3.json()
+
             # Different payload on seq=3 -> 409 PAYLOAD_MISMATCH
             ev3_diff = _transfer("S-GAP", 3, amount=600)
             r3_mis = await c.post("/decide", json=ev3_diff)
@@ -717,5 +724,48 @@ def test_card_inner_cutoff_decisions_100_200_1000() -> None:
                     assert b4["reason_codes"] == ["NONE"]
                     assert b4["matched_rules"] == []
                     assert b4["facts"] == {}
+
+    _run(execute())
+
+
+def test_reason_codes_only_from_winning_decision_rules() -> None:
+    rules = [
+        {
+            "id": "R-HOLD-MULE",
+            "priority": 10,
+            "enabled": True,
+            "text": "If the amount is 1000 Taka or more, then hold it for the analysts as mule activity, and keep checking the rest.",
+        },
+        {
+            "id": "R-DEC-ATO",
+            "priority": 20,
+            "enabled": True,
+            "text": "If the amount is 2000 Taka or more, then decline it as an account takeover, and keep checking the rest.",
+        },
+        {
+            "id": "R-DEC-SCAM",
+            "priority": 30,
+            "enabled": True,
+            "text": "If the amount is 3000 Taka or more, then decline it as a social engineering scam, and keep checking the rest.",
+        },
+    ]
+
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            await c.post(
+                "/decide",
+                json=_start_event(
+                    "S-WIN-REASONS",
+                    rules=rules,
+                    accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                ),
+            )
+            r = await c.post("/decide", json=_transfer("S-WIN-REASONS", 2, amount=3500))
+            b = r.json()
+            assert b["decision"] == "DECLINE"
+            assert b["matched_rules"] == ["R-HOLD-MULE", "R-DEC-ATO", "R-DEC-SCAM"]
+            # Must include reasons ONLY from winning DECLINE rules, NOT R-HOLD-MULE!
+            assert b["reason_codes"] == ["ACCOUNT_TAKEOVER", "SOCIAL_ENGINEERING_SCAM"]
 
     _run(execute())
