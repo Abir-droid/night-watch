@@ -1,0 +1,362 @@
+"""Comprehensive tests for validation, ordering, concurrency, ledger, idempotency, and isolation."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+
+from app.main import app
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _cust(cid: str = "C-1", segment: str = "SALARIED", avg: int = 20000, home_geo: str = "Dhaka") -> dict[str, Any]:
+    return {
+        "id": cid,
+        "segment": segment,
+        "age_band": "26-35",
+        "account_age_days": 500,
+        "last_active_days": 2,
+        "avg_monthly_out": avg,
+        "home_geo": home_geo,
+    }
+
+
+def _start_event(
+    session_id: str,
+    rules: list[dict[str, Any]] | None = None,
+    accounts: list[dict[str, Any]] | None = None,
+    hold_cap: int = 2,
+    gap_ms: int = 150,
+) -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "seq": 1,
+        "type": "SESSION_START",
+        "ts": "2026-12-10T22:00:00+06:00",
+        "received_at": "2026-12-10T22:00:00+06:00",
+        "config": {
+            "night_start": "2026-12-10T22:00:00+06:00",
+            "night_end": "2026-12-11T04:00:00+06:00",
+            "hold_capacity_per_hour": hold_cap,
+            "gap_timeout_ms": gap_ms,
+            "accounts": accounts or [
+                {"account_id": "A-1", "customer_id": "C-1", "balance": 10000},
+                {"account_id": "A-2", "customer_id": "C-2", "balance": 5000},
+            ],
+            "rules": {
+                "version": "R-1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": rules if rules is not None else [],
+            },
+        },
+    }
+
+
+def _transfer(
+    session_id: str,
+    seq: int,
+    ts: str = "2026-12-10T22:05:00+06:00",
+    account_id: str = "A-1",
+    cid: str = "C-1",
+    amount: int = 1000,
+    rail: str = "NPSB",
+    cp_acc: str = "X-99",
+    first_seen: str | None = None,
+    memo: str | None = None,
+) -> dict[str, Any]:
+    ev: dict[str, Any] = {
+        "session_id": session_id,
+        "seq": seq,
+        "type": "TRANSFER",
+        "ts": ts,
+        "received_at": ts,
+        "customer": _cust(cid=cid),
+        "account_id": account_id,
+        "amount": amount,
+        "rail": rail,
+        "device_id": "D-1",
+        "geo": "Dhaka",
+        "counterparty": {
+            "account_id": cp_acc,
+            "bank": "BRAC",
+            "name": "Payee",
+            "first_seen": first_seen,
+        },
+    }
+    if memo is not None:
+        ev["memo"] = memo
+    return ev
+
+
+def test_validation_errors_and_no_seq_consumption() -> None:
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            # 1. MALFORMED_JSON
+            r = await c.post("/decide", content=b"{bad json")
+            assert r.status_code == 400 and r.json() == {"error": "MALFORMED_JSON"}
+
+            r = await c.post("/decide", json=[1, 2, 3])
+            assert r.status_code == 400 and r.json() == {"error": "MALFORMED_JSON"}
+
+            # 2. UNKNOWN_SESSION
+            r = await c.post("/decide", json=_transfer("S-NOPE", 2))
+            assert r.status_code == 400 and r.json() == {"error": "UNKNOWN_SESSION"}
+
+            # Start valid session
+            r = await c.post("/decide", json=_start_event("S-VAL"))
+            assert r.status_code == 200
+
+            # 3. UNKNOWN_TYPE
+            bad_type = _transfer("S-VAL", 2)
+            bad_type["type"] = "MAGIC_EVENT"
+            r = await c.post("/decide", json=bad_type)
+            assert r.status_code == 400 and r.json() == {"error": "UNKNOWN_TYPE"}
+
+            # 4. MISSING_FIELD (first_seen key absent)
+            missing_fs = _transfer("S-VAL", 2)
+            del missing_fs["counterparty"]["first_seen"]
+            r = await c.post("/decide", json=missing_fs)
+            assert r.status_code == 400 and r.json() == {"error": "MISSING_FIELD"}
+
+            # 5. INVALID_FIELD (bool amount, negative amount, unknown rail, bad ts)
+            bool_amt = _transfer("S-VAL", 2)
+            bool_amt["amount"] = True
+            r = await c.post("/decide", json=bool_amt)
+            assert r.status_code == 400 and r.json() == {"error": "INVALID_FIELD"}
+
+            zero_amt = _transfer("S-VAL", 2, amount=0)
+            r = await c.post("/decide", json=zero_amt)
+            assert r.status_code == 400 and r.json() == {"error": "INVALID_FIELD"}
+
+            bad_rail = _transfer("S-VAL", 2, rail="SWIFT")
+            r = await c.post("/decide", json=bad_rail)
+            assert r.status_code == 400 and r.json() == {"error": "INVALID_FIELD"}
+
+            bad_ts = _transfer("S-VAL", 2, ts="2026-12-10T22:05:00Z")
+            r = await c.post("/decide", json=bad_ts)
+            assert r.status_code == 400 and r.json() == {"error": "INVALID_FIELD"}
+
+            # 6. UNKNOWN_ACCOUNT (source and INTERNAL receiver)
+            r = await c.post("/decide", json=_transfer("S-VAL", 2, account_id="A-999"))
+            assert r.status_code == 400 and r.json() == {"error": "UNKNOWN_ACCOUNT"}
+
+            r = await c.post("/decide", json=_transfer("S-VAL", 2, rail="INTERNAL", cp_acc="A-999"))
+            assert r.status_code == 400 and r.json() == {"error": "UNKNOWN_ACCOUNT"}
+
+            # 7. All 400s above MUST NOT consume seq=2! Now send valid seq=2:
+            r = await c.post("/decide", json=_transfer("S-VAL", 2, amount=1000))
+            assert r.status_code == 200
+            assert r.json()["decision"] == "APPROVE"
+            assert r.json()["balance_after"] == 9000
+
+    _run(execute())
+
+
+def test_gap_timeout_stale_seq_idempotency_and_payload_mismatch() -> None:
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            r = await c.post("/decide", json=_start_event("S-GAP", gap_ms=120))
+            assert r.status_code == 200
+
+            # seq=2 is dropped; send seq=3 -> waits ~120ms, skips seq=2, processes seq=3
+            ev3 = _transfer("S-GAP", 3, amount=500)
+            r3 = await c.post("/decide", json=ev3)
+            assert r3.status_code == 200
+            assert r3.json()["balance_after"] == 9500
+
+            # Late arrival of dropped seq=2 -> 409 STALE_SEQ
+            ev2 = _transfer("S-GAP", 2, amount=500)
+            r2 = await c.post("/decide", json=ev2)
+            assert r2.status_code == 409 and r2.json() == {"error": "STALE_SEQ"}
+
+            # Update rules to decline everything, then resend duplicate seq=3 -> must get original APPROVE
+            upd = {
+                "session_id": "S-GAP",
+                "seq": 4,
+                "type": "RULES_UPDATE",
+                "ts": "2026-12-10T22:06:00+06:00",
+                "received_at": "2026-12-10T22:06:00+06:00",
+                "rules": {
+                    "version": "R-2",
+                    "default": {"decision": "DECLINE", "reason": "NONE"},
+                    "rules": [],
+                },
+            }
+            assert (await c.post("/decide", json=upd)).status_code == 200
+
+            r3_dup = await c.post("/decide", json=ev3)
+            assert r3_dup.status_code == 200
+            assert r3_dup.json() == r3.json()
+
+            # Different payload on seq=3 -> 409 PAYLOAD_MISMATCH
+            ev3_diff = _transfer("S-GAP", 3, amount=600)
+            r3_mis = await c.post("/decide", json=ev3_diff)
+            assert r3_mis.status_code == 409 and r3_mis.json() == {"error": "PAYLOAD_MISMATCH"}
+
+    _run(execute())
+
+
+def test_rush_hour_concurrency_and_ledger_consistency() -> None:
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            # Balance = 10000. Send 30 concurrent transfers of 1000 each (seqs 2..31)
+            # Only first 10 should APPROVE; remaining 20 must DECLINE with INSUFFICIENT_FUNDS!
+            await c.post("/decide", json=_start_event("S-RUSH", gap_ms=300))
+
+            events = [
+                _transfer(
+                    "S-RUSH",
+                    seq=i,
+                    ts=f"2026-12-10T22:05:{i:02d}+06:00",
+                    amount=1000,
+                )
+                for i in range(2, 32)
+            ]
+            # Send reversed/jumbled order concurrently
+            jumbled = list(reversed(events))
+            responses = await asyncio.gather(*(c.post("/decide", json=ev) for ev in jumbled))
+
+            by_seq = {ev["seq"]: res.json() for ev, res in zip(jumbled, responses)}
+            for seq in range(2, 12):
+                assert by_seq[seq]["decision"] == "APPROVE"
+                assert by_seq[seq]["balance_after"] == 10000 - (seq - 1) * 1000
+            for seq in range(12, 32):
+                assert by_seq[seq]["decision"] == "DECLINE"
+                assert by_seq[seq]["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+                assert by_seq[seq]["balance_after"] == 0
+
+    _run(execute())
+
+
+def test_hold_capacity_internal_transfer_freeze_and_analyst_verdicts() -> None:
+    rules = [
+        {
+            "id": "R-HOLD",
+            "priority": 20,
+            "enabled": True,
+            "text": "If the amount is 2000 Taka or more, then hold it for the analysts as mule activity, and keep checking the rest.",
+        },
+        {
+            "id": "R-FREEZE",
+            "priority": 10,
+            "enabled": True,
+            "text": "If the payee has been confirmed as a fraudster, then decline it as an account takeover, freeze the account, and don't check any further rules.",
+        },
+    ]
+
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            await c.post("/decide", json=_start_event("S-BANK", rules=rules, hold_cap=1))
+
+            # seq=2: INTERNAL transfer 3000 -> HOLD (uses 1/1 capacity for hour 22). A-1: 10000->7000, A-2 still 5000!
+            r2 = await c.post("/decide", json=_transfer("S-BANK", 2, amount=3000, rail="INTERNAL", cp_acc="A-2"))
+            assert r2.json()["decision"] == "HOLD"
+            assert r2.json()["balance_after"] == 7000
+
+            # seq=3: another 2000 INTERNAL transfer in same hour -> capacity exceeded -> APPROVE with HOLD_CAPACITY_EXCEEDED!
+            # Credits A-2 immediately (5000 + 2000 = 7000), A-1: 7000 -> 5000
+            r3 = await c.post("/decide", json=_transfer("S-BANK", 3, amount=2000, rail="INTERNAL", cp_acc="A-2"))
+            b3 = r3.json()
+            assert b3["decision"] == "APPROVE"
+            assert b3["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+            assert b3["matched_rules"] == ["R-HOLD"]
+            assert b3["balance_after"] == 5000
+
+            # seq=4: ANALYST_VERDICT LEGIT on seq=2 -> captures hold & credits A-2 (7000 + 3000 = 10000)
+            v4 = {
+                "session_id": "S-BANK",
+                "seq": 4,
+                "type": "ANALYST_VERDICT",
+                "ts": "2026-12-10T22:10:00+06:00",
+                "received_at": "2026-12-10T22:10:00+06:00",
+                "ref_seq": 2,
+                "verdict": "LEGIT",
+            }
+            assert (await c.post("/decide", json=v4)).json()["decision"] == "ACK"
+
+            # Verify A-2 now has 10000 via a transfer from A-2 to X-1 (1000, in next hour 23 -> HOLD, balance_after=9000)
+            r5 = await c.post("/decide", json=_transfer("S-BANK", 5, ts="2026-12-10T23:00:00+06:00", account_id="A-2", cid="C-2", amount=1000, cp_acc="X-BAD"))
+            assert r5.json()["decision"] == "APPROVE"
+            assert r5.json()["balance_after"] == 9000
+
+            # seq=6: ANALYST_VERDICT FRAUD on seq=5 (even though seq=5 was APPROVE!) -> marks X-BAD confirmed_fraud!
+            v6 = {
+                "session_id": "S-BANK",
+                "seq": 6,
+                "type": "ANALYST_VERDICT",
+                "ts": "2026-12-10T23:01:00+06:00",
+                "received_at": "2026-12-10T23:01:00+06:00",
+                "ref_seq": 5,
+                "verdict": "FRAUD",
+            }
+            assert (await c.post("/decide", json=v6)).status_code == 200
+
+            # seq=7: A-1 sends 500 to X-BAD -> R-FREEZE triggers DECLINE + FREEZE!
+            r7 = await c.post("/decide", json=_transfer("S-BANK", 7, ts="2026-12-10T23:02:00+06:00", account_id="A-1", cid="C-1", amount=500, cp_acc="X-BAD"))
+            b7 = r7.json()
+            assert b7["decision"] == "DECLINE"
+            assert b7["actions"] == [{"type": "FREEZE", "account_id": "A-1"}]
+            assert b7["facts"]["counterparty.confirmed_fraud"] is True
+            assert b7["balance_after"] == 5000
+
+            # seq=8: SALARY_CREDIT into frozen A-1 still credits! (5000 + 4000 = 9000)
+            sal8 = {
+                "session_id": "S-BANK",
+                "seq": 8,
+                "type": "SALARY_CREDIT",
+                "ts": "2026-12-10T23:03:00+06:00",
+                "received_at": "2026-12-10T23:03:00+06:00",
+                "customer": _cust("C-1"),
+                "account_id": "A-1",
+                "amount": 4000,
+                "source": "ACME Corp",
+            }
+            r8 = await c.post("/decide", json=sal8)
+            assert r8.json()["decision"] == "APPROVE"
+            assert r8.json()["balance_after"] == 9000
+
+            # seq=9: Later money-out from frozen A-1 -> DECLINE ACCOUNT_FROZEN at step 2
+            r9 = await c.post("/decide", json=_transfer("S-BANK", 9, ts="2026-12-10T23:04:00+06:00", account_id="A-1", cid="C-1", amount=100, cp_acc="X-OK"))
+            b9 = r9.json()
+            assert b9["decision"] == "DECLINE"
+            assert b9["reason_codes"] == ["ACCOUNT_FROZEN"]
+            assert b9["matched_rules"] == []
+            assert b9["actions"] == []
+            assert b9["balance_after"] == 9000
+
+    _run(execute())
+
+
+def test_compilation_failed_422_semantics() -> None:
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            bad_start = _start_event(
+                "S-BADRULE",
+                rules=[{"id": "R-BAD", "priority": 1, "enabled": True, "text": "gibberish without outcome"}],
+            )
+            bad_start["config"]["rules"]["default"] = {"decision": "HOLD", "reason": "MULE_ACTIVITY"}
+
+            r1 = await c.post("/decide", json=bad_start)
+            assert r1.status_code == 422 and r1.json() == {"error": "COMPILATION_FAILED"}
+
+            # Duplicate of failed SESSION_START returns same 422
+            r1_dup = await c.post("/decide", json=bad_start)
+            assert r1_dup.status_code == 422 and r1_dup.json() == {"error": "COMPILATION_FAILED"}
+
+            # Night exists with config/accounts and uses ruleset's default!
+            r2 = await c.post("/decide", json=_transfer("S-BADRULE", 2, amount=1000))
+            assert r2.status_code == 200
+            assert r2.json()["decision"] == "HOLD"
+            assert r2.json()["reason_codes"] == ["MULE_ACTIVITY"]
+
+    _run(execute())
