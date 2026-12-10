@@ -405,3 +405,21 @@ def test_curly_apostrophe_stop_and_preserve_quoted_literals() -> None:
     assert r.when == {"fact": "event.memo", "op": "eq", "value": "don\u2019t touch \u2018this\u2019"}
     assert eval_condition(r.when, {"event.memo": "don\u2019t touch \u2018this\u2019"}) is True
     assert eval_condition(r.when, {"event.memo": "don't touch 'this'"}) is False
+
+
+def test_card_inner_amount_cutoff_100_vs_200_vs_1000() -> None:
+    r100 = compile_rule_text(_rule(
+        "If the number of earlier card payments on the same card of 100 Taka or less "
+        "in the 10 minutes before this one is at least 2, "
+        "then decline it as card testing, and keep checking the rest."
+    ))
+    assert r100.when == {"fact": "f.small_card_10m", "op": "gte", "value": 2}
+
+    for cutoff in (200, 1000):
+        r_unsup = compile_rule_text(_rule(
+            f"If the number of earlier card payments on the same card of {cutoff} Taka or less "
+            "in the 10 minutes before this one is at least 2, "
+            "then decline it as card testing, and keep checking the rest."
+        ))
+        assert r_unsup.when == {"fact": "__unknown__", "op": "gte", "value": 2}
+        assert eval_condition(r_unsup.when, {"f.card_count_10m": 5, "f.small_card_10m": 5}) is False

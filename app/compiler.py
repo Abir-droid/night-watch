@@ -527,6 +527,60 @@ def _extract_window_mins(s: str) -> int | None:
     return None
 
 
+def _extract_inner_amount_filter(s: str) -> tuple[str, int] | None:
+    """Extract an inner amount comparison (op, value) from a feature phrase, if present."""
+    # Strip the window phrase first so its minute count cannot interfere
+    cleaned = re.sub(
+        r"\b(?:in|during|over|for|within)\s+the\s+(?:(?:last|past|previous|preceding)\s+)?\d+\s+minutes?(?:\s+(?:before|prior))?\b",
+        " ",
+        s,
+        flags=re.I,
+    )
+    prefix = r"(?:whose\s+(?:event\.)?amount\s+is|of|with\s+(?:an?\s+)?amount(?:\s+of|\s+is)?)"
+    # Form A: prefixed ("whose amount is ...", "of ...", "with amount ...")
+    m = re.search(
+        rf"\b{prefix}\s+(?:(at\s+most|no\s+more\s+than|at\s+least|more\s+than|greater\s+than|less\s+than)\s+(-?\d+)(?:\s+(?:taka|bdt))?|(-?\d+)(?:\s+(?:taka|bdt))?\s+or\s+(more|less))\b",
+        cleaned,
+        re.I,
+    )
+    if m:
+        if m.group(1) is not None:
+            phrase = re.sub(r"\s+", " ", m.group(1).lower())
+            op_map = {
+                "at most": "lte",
+                "no more than": "lte",
+                "at least": "gte",
+                "more than": "gt",
+                "greater than": "gt",
+                "less than": "lt",
+            }
+            return op_map[phrase], int(m.group(2))
+        op = "gte" if m.group(4).lower() == "more" else "lte"
+        return op, int(m.group(3))
+
+    # Form B: unprefixed with explicit currency ("100 Taka or less", "at least 10000 Taka")
+    m2 = re.search(
+        r"\b(?:(at\s+most|no\s+more\s+than|at\s+least|more\s+than|greater\s+than|less\s+than)\s+(-?\d+)\s+(?:taka|bdt)|(-?\d+)\s+(?:taka|bdt)\s+or\s+(more|less))\b",
+        cleaned,
+        re.I,
+    )
+    if m2:
+        if m2.group(1) is not None:
+            phrase = re.sub(r"\s+", " ", m2.group(1).lower())
+            op_map = {
+                "at most": "lte",
+                "no more than": "lte",
+                "at least": "gte",
+                "more than": "gt",
+                "greater than": "gt",
+                "less than": "lt",
+            }
+            return op_map[phrase], int(m2.group(2))
+        op = "gte" if m2.group(4).lower() == "more" else "lte"
+        return op, int(m2.group(3))
+    return None
+
+
 def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> str:
     """Map a subject English phrase to an exact keyword from §2, or '__unknown__'."""
     s = _restore_strings_and_parens(subject_raw, strings, parens).strip().lower()
@@ -612,8 +666,11 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "__unknown__"
 
         # Counts
+        amt_filt = _extract_inner_amount_filter(s)
         is_fail_login = ("failed" in s or "unsuccessful" in s or "did not succeed" in s or "did not work" in s or "equals false" in s)
         if is_fail_login and ("login" in s or "log in" in s or "logging in" in s):
+            if amt_filt is not None:
+                return "__unknown__"
             if "same device" in s:
                 return "f.dev_fail_30m" if win == 30 else "__unknown__"
             if win == 25:
@@ -623,11 +680,15 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "__unknown__"
 
         if "bill payment" in s and "outgoing" not in s and "mfs" not in s:
+            if amt_filt is not None:
+                return "__unknown__"
             return "f.bills_20m" if win == 20 else "__unknown__"
 
         if "card payment" in s and "outgoing" not in s:
-            if "100" in s and ("at most" in s or "or less" in s or "no more than" in s):
-                return "f.small_card_10m" if win == 10 else "__unknown__"
+            if amt_filt is not None:
+                if amt_filt == ("lte", 100) and win == 10:
+                    return "f.small_card_10m"
+                return "__unknown__"
             if win == 5:
                 return "f.card_cnt_5m"
             if win == 10:
@@ -638,10 +699,14 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
                 return "f.card_30m"
             return "__unknown__"
 
-        if "device" in s and "10000" in s:
-            return "f.dev_big_60m" if win == 60 else "__unknown__"
+        if "device" in s and amt_filt is not None:
+            if amt_filt == ("gte", 10000) and win == 60:
+                return "f.dev_big_60m"
+            return "__unknown__"
 
         if ("mfs cash-out" in s or "cash-out" in s or "cashout" in s or "cash out" in s) and "outgoing" not in s and "same device" not in s:
+            if amt_filt is not None:
+                return "__unknown__"
             if "same customer" in s:
                 return "f.cash_count_60m" if win == 60 else "__unknown__"
             if "same account" in s:
@@ -649,6 +714,8 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "__unknown__"
 
         if "outgoing" in s or ("transfer" in s and "mfs" in s and "card" in s and "bill" in s):
+            if amt_filt is not None:
+                return "__unknown__"
             if win == 60:
                 return "f.out_cnt_60m"
             if win in (10, 15, 20, 25, 30):
@@ -885,21 +952,20 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
     def _restore_inner(text: str) -> str:
         return re.sub(r"__INNERFILT_(\d+)__", lambda mm: inner_filters[int(mm.group(1))], text)
 
-    # Protect inner feature amount-threshold filters (only when followed by a window or outer comparison)
-    inner_thresh = (
-        r"(?:at\s+least\s+10000(?:\s+(?:Taka|BDT))?|"
-        r"10000(?:\s+(?:Taka|BDT))?\s+or\s+more|"
-        r"at\s+most\s+100(?:\s+(?:Taka|BDT))?|"
-        r"no\s+more\s+than\s+100(?:\s+(?:Taka|BDT))?|"
-        r"100(?:\s+(?:Taka|BDT))?\s+or\s+less)"
-    )
+    # Protect inner feature amount-threshold filters (any cutoff, prefixed or with explicit currency,
+    # when followed by a window or outer comparison)
+    op_num_opt = r"(?:(?:at\s+least|at\s+most|no\s+more\s+than|more\s+than|greater\s+than|less\s+than)\s+-?\d+(?:\s+(?:Taka|BDT))?|-?\d+(?:\s+(?:Taka|BDT))?\s+or\s+(?:more|less))"
+    op_num_curr = r"(?:(?:at\s+least|at\s+most|no\s+more\s+than|more\s+than|greater\s+than|less\s+than)\s+-?\d+\s+(?:Taka|BDT)|-?\d+\s+(?:Taka|BDT)\s+or\s+(?:more|less))"
     inner_prefix = r"(?:whose\s+(?:event\.)?amount\s+is|of|with\s+(?:an?\s+)?amount(?:\s+of|\s+is)?)"
-    s_num = re.sub(
-        rf"\b(?:{inner_prefix}\s+)?{inner_thresh}\b(?=.*\b(?:"
-        r"in\s+the\s+\d+\s+minutes?|is|was|equals?|"
+    outer_tail = (
+        r"(?=.*\b(?:"
+        r"(?:in|during|over|for|within)\s+the\s+(?:(?:last|past|previous|preceding)\s+)?\d+\s+minutes?|is|was|equals?|"
         r"at\s+least|at\s+most|no\s+more\s+than|more\s+than|greater\s+than|less\s+than|"
         r"-?\d+(?:\s+\w+)?\s+or\s+(?:more|less)"
-        r")\b)",
+        r")\b)"
+    )
+    s_num = re.sub(
+        rf"\b(?:{inner_prefix}\s+{op_num_opt}|{op_num_curr})\b{outer_tail}",
         _stash_inner,
         s,
         flags=re.I,

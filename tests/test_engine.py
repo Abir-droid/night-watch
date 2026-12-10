@@ -650,3 +650,72 @@ def test_regression_4_issues_end_to_end() -> None:
             assert rb.json()["decision"] == "APPROVE"
 
     _run(execute())
+
+
+def test_card_inner_cutoff_decisions_100_200_1000() -> None:
+    def _card(session_id: str, seq: int, ts: str, amount: int) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "seq": seq,
+            "type": "CARD_TXN",
+            "ts": ts,
+            "received_at": ts,
+            "customer": _cust("C-1"),
+            "account_id": "A-1",
+            "amount": amount,
+            "card_id": "CARD-CUT",
+            "merchant": {"id": "M-1", "category": "GROCERY", "country": "BD"},
+            "entry_mode": "ONLINE",
+        }
+
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            for cutoff in (100, 200, 1000):
+                sid = f"S-CUTOFF-{cutoff}"
+                rules = [
+                    {
+                        "id": f"R-CUT-{cutoff}",
+                        "priority": 10,
+                        "enabled": True,
+                        "text": (
+                            f"If the number of earlier card payments on the same card of {cutoff} Taka or less "
+                            "in the 10 minutes before this one is at least 2, "
+                            "then decline it as card testing, and keep checking the rest."
+                        ),
+                    }
+                ]
+                await c.post(
+                    "/decide",
+                    json=_start_event(
+                        sid,
+                        rules=rules,
+                        accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                    ),
+                )
+
+                # With zero prior payments, all three cutoffs must APPROVE
+                r2 = await c.post("/decide", json=_card(sid, 2, "2026-12-10T22:00:00+06:00", cutoff))
+                b2 = r2.json()
+                assert b2["decision"] == "APPROVE", (cutoff, b2)
+                assert b2["matched_rules"] == []
+
+                # Second qualifying payment (only 1 prior) -> APPROVE
+                r3 = await c.post("/decide", json=_card(sid, 3, "2026-12-10T22:02:00+06:00", cutoff))
+                assert r3.json()["decision"] == "APPROVE"
+
+                # Third payment (2 qualifying prior payments): only 100-Taka rule DECLINEs; 200 and 1000 APPROVE
+                r4 = await c.post("/decide", json=_card(sid, 4, "2026-12-10T22:04:00+06:00", 500))
+                b4 = r4.json()
+                if cutoff == 100:
+                    assert b4["decision"] == "DECLINE"
+                    assert b4["reason_codes"] == ["CARD_TESTING"]
+                    assert b4["matched_rules"] == ["R-CUT-100"]
+                    assert b4["facts"] == {"f.small_card_10m": 2}
+                else:
+                    assert b4["decision"] == "APPROVE"
+                    assert b4["reason_codes"] == ["NONE"]
+                    assert b4["matched_rules"] == []
+                    assert b4["facts"] == {}
+
+    _run(execute())
