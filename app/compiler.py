@@ -116,11 +116,11 @@ def _extract_outcome_and_condition(masked: str) -> tuple[str, str, bool, bool, s
 
     # Stop flag
     stop_true_re = re.compile(
-        r"(?:,?\s*\band\s+|\.\s*(?:once\s+(?:that|it)\s+matches,?\s*)?|,?\s*)(?:don't|do\s+not)\s+check\s+any\s+further\s+rules\.?",
+        r"(?:,?\s*\band\s+|\.\s*(?:(?:once|when|if)\s+(?:that|it)\s+matches,?\s*|(?:once|when)\s+matched,?\s*)?|,?\s*)(?:don't|do\s+not)\s+check\s+any\s+further\s+rules\.?",
         re.I,
     )
     stop_false_re = re.compile(
-        r"(?:,?\s*\band\s+|\.\s*(?:once\s+(?:that|it)\s+matches,?\s*)?|,?\s*)keep\s+checking\s+the\s+rest\.?",
+        r"(?:,?\s*\band\s+|\.\s*(?:(?:once|when|if)\s+(?:that|it)\s+matches,?\s*|(?:once|when)\s+matched,?\s*)?|,?\s*)keep\s+checking\s+the\s+rest\.?",
         re.I,
     )
 
@@ -217,17 +217,31 @@ def _protect_intra_leaf(s: str) -> tuple[str, dict[str, str]]:
     # Protect list operators that span up to a boolean boundary or end
     # Only match strict list element tokens so we don't greedily swallow the next boolean clause
     enum_alt = (
+        r"(?-i:"
         r"NPSB|BEFTN|RTGS|INTERNAL|ONLINE|POS|FRAUD|LEGIT|"
         r"STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL|"
         r"18-25|26-35|36-45|46-59|60\+|"
         r"LOGIN|DEVICE_CHANGE|SIM_SWAP|PASSWORD_RESET|BENEFICIARY_ADD|"
         r"TRANSFER|MFS_CASHOUT|CARD_TXN|BILL_PAY|SALARY_CREDIT|REMITTANCE_IN|ANALYST_VERDICT"
+        r")"
     )
-    list_item_pat = rf"(?:__STR_\d+__|-?\d+|true|false|null|{enum_alt})"
+    plain_enum_alt = (
+        r"elderly\s+customers?|expat\s+family|point\s+of\s+sale|60\s+or\s+(?:more|older)|"
+        r"device\s+changes?|sim\s+swaps?|password\s+resets?|beneficiary\s+adds?|"
+        r"mfs\s+cash-?outs?|card\s+payments?|bill\s+payments?|salary\s+credits?|"
+        r"incoming\s+remittances?|analyst\s+verdicts?"
+    )
+    list_item_pat = rf"(?:(?:(?:the\s+)?(?:string|number)\s+)?(?:__STR_\d+__|-?\d+)|true|false|null|{enum_alt}|{plain_enum_alt})"
     list_seq_pat = rf"{list_item_pat}(?:\s*(?:,|\bor\b|\band\b)\s*{list_item_pat})*"
 
     s = re.sub(
         r"\b(?:is\s+)?(?:one|none)\s+of\s+an\s+empty\s+list\s+of\s+values(?:\s*,\s*which\s+is\s+(?:never|always)\s+true)?",
+        lambda m: stash(m.group(0)),
+        s,
+        flags=re.I,
+    )
+    s = re.sub(
+        r"\bcontains\s+any\s+of\s+an\s+empty\s+list(?:\s+of\s+values)?(?:\s*,\s*which\s+is\s+never\s+true)?",
         lambda m: stash(m.group(0)),
         s,
         flags=re.I,
@@ -245,12 +259,12 @@ def _protect_intra_leaf(s: str) -> tuple[str, dict[str, str]]:
         flags=re.I,
     )
 
-    # Protect "missing or null"
-    s = re.sub(r"\bmissing\s+or\s+null\b", lambda m: stash(m.group(0)), s, flags=re.I)
+    # Protect "missing or null" / "null or missing"
+    s = re.sub(r"\b(?:missing\s+or\s+null|null\s+or\s+missing)\b", lambda m: stash(m.group(0)), s, flags=re.I)
 
-    # Protect numeric boundary "X [units] [ago] or more/less"
+    # Protect numeric boundary "X [units] [ago] or more/less [ago]"
     s = re.sub(
-        r"-?\d+(?:\s+(?:Taka|BDT|minutes?|mins?|days?|hours?|times?))?(?:\s+ago)?\s+or\s+(?:more|less)\b",
+        r"-?\d+(?:\s+(?:Taka|BDT|minutes?|mins?|days?|hours?|times?))?(?:\s+ago)?\s+or\s+(?:more|less)(?:\s+ago)?\b",
         lambda m: stash(m.group(0)),
         s,
         flags=re.I,
@@ -258,16 +272,25 @@ def _protect_intra_leaf(s: str) -> tuple[str, dict[str, str]]:
     # Also "aged 60 or more" / "60 or older"
     s = re.sub(r"\b60\s+or\s+(?:more|older)\b", lambda m: stash(m.group(0)), s, flags=re.I)
 
-    # Protect event-type combinations inside feature descriptions when unparenthesized
+    # Protect event-type combinations and window clauses inside feature descriptions when unparenthesized
     for phrase in (
-        r"(?:a\s+)?transfers?\s*,\s*(?:an?\s+)?MFS\s+cash-outs?\s*,\s*(?:a\s+)?card\s+payments?\s+or\s+(?:a\s+)?bill\s+payments?",
-        r"(?:a\s+)?transfers?\s+or\s+(?:an?\s+)?MFS\s+cash-outs?",
+        r"(?:a\s+)?transfers?\s*,\s*(?:an?\s+)?MFS\s+cash-?outs?\s*,\s*(?:a\s+)?card\s+payments?\s*,?\s+or\s+(?:a\s+)?bill\s+payments?",
+        r"(?:a\s+)?transfers?\s+or\s+(?:an?\s+)?MFS\s+cash-?outs?",
         r"(?:a\s+)?transfers?\s+or\s+(?:a\s+)?logins?",
         r"(?:a\s+)?logins?\s+or\s+(?:a\s+)?transfers?",
         r"online\s+or\s+(?:at\s+a\s+)?(?:point\s+of\s+sale|POS)",
         r"city\s+or\s+district",
+        r"(?:with\s+)?both\s+ends\s+of\s+the\s+window\s+included",
     ):
         s = re.sub(rf"\b{phrase}\b", lambda m: stash(m.group(0)), s, flags=re.I)
+
+    # Protect optional trailing window-inclusion note with comma if unparenthesized
+    s = re.sub(
+        r",\s*(?:(?:with\s+)?both\s+ends\s+of\s+the\s+window\s+included|(?:the\s+)?current\s+event\s+(?:also\s+counts|does\s+not\s+count))\b",
+        lambda m: stash(m.group(0)),
+        s,
+        flags=re.I,
+    )
 
     return s, protections
 
@@ -293,8 +316,8 @@ def _tokenize_cond(s: str) -> list[tuple[str, str]]:
     # Order matters: longer phrases first!
     token_specs = [
         ("NOT", r"\bit\s+is\s+not\s+the\s+case\s+that\b"),
-        ("EMPTY_ALL", r"\ball\s+of\s+an\s+empty\s+list\s+of\s+conditions(?:\s+are\s+met)?(?:\s*,\s*which\s+is\s+always\s+true)?"),
-        ("EMPTY_ANY", r"\bany\s+of\s+an\s+empty\s+list\s+of\s+conditions(?:\s+are\s+met)?(?:\s*,\s*which\s+is\s+never\s+true)?"),
+        ("EMPTY_ALL", r"\ball\s+of\s+an\s+empty\s+list\s+of\s+conditions(?:\s+(?:are|is)\s+met)?(?:\s*,\s*which\s+is\s+always\s+true)?"),
+        ("EMPTY_ANY", r"\bany\s+(?:one\s+)?of\s+an\s+empty\s+list\s+of\s+conditions(?:\s+(?:are|is)\s+met)?(?:\s*,\s*which\s+is\s+(?:never|always)\s+true)?"),
         ("ALL_HEADER", r"\ball\s+of\s+(?:these|the\s+following)\s*:"),
         ("ANY_HEADER", r"\bany\s+(?:one\s+)?of\s+(?:these|the\s+following)\s*:"),
         ("ANY_HEADER", r"\bat\s+least\s+one\s+of\s+(?:these|the\s+following)\s*:"),
@@ -391,9 +414,7 @@ class _CondParser:
                 sep = self.consume()[0]
                 items.append(self.parse_unit())
                 if sep == "AND":
-                    # Stop greedy capture if next is AND_TOP
-                    if self.peek() and self.peek()[0] == "AND_TOP":
-                        break
+                    break
             return {"all": items}
         if kind == "EITHER":
             self.consume()
@@ -508,7 +529,12 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
 
     # Check if a window is mentioned for a windowed feature
     win = _extract_window_mins(s)
-    inc_current = bool(re.search(r"including\s+this\s+one|current\s+event\s+also\s+counts|this\s+event\s+also\s+counts", s))
+    inc_current = bool(re.search(
+        r"including\s+(?:this\s+one|the\s+current(?:\s+event)?|this\s+(?:event|transfer|payment|cash-?out))"
+        r"|(?:current|this)\s+(?:event|transfer|payment|cash-?out)\s+also\s+counts"
+        r"|also\s+count(?:s|ing)\s+(?:this|the\s+current)",
+        s,
+    ))
 
     # 1. "minutes since ..." features & built-in
     if "beneficiary" in s and ("minute" in s or "added" in s):
@@ -519,15 +545,15 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "f.mins_since_device_change"
     if "password" in s and "reset" in s:
         if "method" in s or "how" in s:
-            return "f.last_reset_method" if ("latest" in s or "last" in s or "earlier" in s) else "event.method"
+            return "f.last_reset_method" if ("latest" in s or "last" in s or "earlier" in s or "recent" in s) else "event.method"
         if "minute" in s or "ago" in s or "since" in s:
             return "f.mins_since_reset"
     if "minute" in s and ("since" in s or "ago" in s):
-        if "failed" in s and "login" in s:
+        if "failed" in s and ("login" in s or "log in" in s or "logging in" in s):
             return "f.mins_since_fail"
-        if "login" in s or "logged in" in s:
+        if "login" in s or "log in" in s or "logged in" in s or "logging in" in s:
             return "f.mins_since_login"
-        if "outgoing" in s or "transfers, mfs" in s:
+        if "outgoing" in s or "transfers, mfs" in s or ("transfer" in s and "mfs" in s and "card" in s and "bill" in s):
             return "f.mins_since_out"
         return "__unknown__"
 
@@ -552,14 +578,14 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "__unknown__"
 
         # Max amount
-        if "largest" in s or "maximum" in s or "max " in s:
+        if "largest" in s or "highest" in s or "maximum" in s or "max " in s:
             if "card" in s:
                 if win == 120:
                     return "f.card_max_120m"
                 if win == 30:
                     return "f.card_max_30m"
                 return "__unknown__"
-            if "mfs" in s or "cash-out" in s or "cash out" in s:
+            if "mfs" in s or "cash-out" in s or "cashout" in s or "cash out" in s:
                 return "f.cash_max_45m" if win == 45 else "__unknown__"
             if "transfer" in s:
                 return "f.tr_max_60m" if win == 60 else "__unknown__"
@@ -569,7 +595,7 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         if "sum" in s or "total amount" in s:
             if ("transfers or logins" in s or ("transfer" in s and "login" in s)) and "customer" in s:
                 return "f.cust_amt_60m" if win == 60 else "__unknown__"
-            if "never paid before" in s or "new payee" in s or "first_seen" in s:
+            if "never paid before" in s or "new payee" in s or "first_seen" in s or "first paid" in s:
                 return "f.out_new_sum_90m" if win == 90 else "__unknown__"
             if "outgoing" in s or "bill payment" in s:
                 if inc_current and win == 30:
@@ -605,7 +631,7 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
                 return "f.card_30m"
             return "__unknown__"
 
-        if ("mfs cash-out" in s or "cash-out" in s) and "outgoing" not in s and "same device" not in s:
+        if ("mfs cash-out" in s or "cash-out" in s or "cashout" in s or "cash out" in s) and "outgoing" not in s and "same device" not in s:
             if "same customer" in s:
                 return "f.cash_count_60m" if win == 60 else "__unknown__"
             if "same account" in s:
@@ -626,12 +652,12 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
 
     # 3. Latest earlier value features (no window)
     if "memo" in s:
-        if "latest" in s or "last" in s or "earlier" in s or "previous" in s:
-            if "mfs" in s or "cash-out" in s or "outgoing" in s:
+        if "latest" in s or "last" in s or "earlier" in s or "previous" in s or "recent" in s:
+            if "mfs" in s or "cash-out" in s or "cashout" in s or "cash out" in s or "outgoing" in s:
                 return "f.last_out_memo"
             return "f.last_memo"
         return "event.memo"
-    if ("latest" in s or "last" in s or "earlier" in s) and "device" in s and ("new" in s or "after" in s):
+    if ("latest" in s or "last" in s or "earlier" in s or "recent" in s) and "device" in s and ("new" in s or "after" in s):
         return "f.new_device"
 
     # 4. Built-in facts
@@ -645,7 +671,7 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "txn.amount_pct_of_monthly_avg"
     if "never paid before" in s or "payee is new" in s or "new payee" in s or "whether the payee is new" in s:
         return "counterparty.is_new"
-    if "days ago" in s and "first paid" in s:
+    if ("days ago" in s or "days since" in s) and "first paid" in s:
         return "counterparty.first_seen_days"
     if "confirmed" in s and "fraud" in s:
         return "counterparty.confirmed_fraud"
@@ -655,7 +681,7 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "event.type"
     if "average monthly" in s or "monthly average" in s:
         return "event.customer.avg_monthly_out"
-    if "account age" in s or "days since the account was opened" in s:
+    if "account age" in s or "days since the account was opened" in s or "account was opened" in s:
         return "event.customer.account_age_days"
     if "last active" in s or "days since the customer was last active" in s:
         return "event.customer.last_active_days"
@@ -727,36 +753,75 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
 
 def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[str, Any]:
     s = leaf_raw.strip().rstrip(".")
+    # Expand leading contractions like "it's" / "that's"
+    s = re.sub(r"^(it|that)'s\b", r"\1 is", s, flags=re.I)
 
     # 0. Plain-English published enum/boolean shorthands (must run BEFORE numeric boundary regexes
     # so "aged 60 or more" is not misparsed as >= 60!)
     low = s.lower()
-    if re.search(r"\baged\s+60\s+or\s+more\b|\b60\s+or\s+older\b", low):
-        return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
-    if re.search(r"\b(?:is|are)\s+(?:an?\s+)?elderly\s+customer", low) and "sum" not in low and "minute" not in low:
-        return {"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"}
-    if ("never paid before" in low or "payee is new" in low or "new payee" in low) and not any(
-        w in low for w in ("sum", "minute", "first_seen", "number", "string", "is not equal", "something other", "missing", "equals", "is equal", "true", "false")
-    ):
-        return {"fact": "counterparty.is_new", "op": "eq", "value": True}
-    if "confirmed" in low and "fraud" in low and not any(
-        w in low for w in ("is not equal", "something other", "missing", "equals", "is equal", "true", "false")
-    ):
-        return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
-    if ("sent by" in low or "over" in low or "via" in low) and any(r in low for r in ("rtgs", "npsb", "beftn", "internal")) and "is one of" not in low and "is none of" not in low:
-        for rail in ("RTGS", "NPSB", "BEFTN", "INTERNAL"):
-            if rail.lower() in low:
-                return {"fact": "event.rail", "op": "eq", "value": rail}
-    if "from the customer's home" in low or "in the customer's home" in low:
-        return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
+    has_explicit_op = any(
+        w in low
+        for w in (
+            "is not equal",
+            "something other",
+            "is one of",
+            "is none of",
+            "missing",
+            "equals",
+            "is equal",
+            "true",
+            "false",
+            "number",
+            "string",
+        )
+    )
+    if not has_explicit_op:
+        if re.search(r"\baged\s+60\s+or\s+more\b|\b60\s+or\s+older\b", low):
+            return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
+        m_age = re.search(r"\baged\s+(18-25|26-35|36-45|46-59)\b", low)
+        if m_age:
+            return {"fact": "event.customer.age_band", "op": "eq", "value": m_age.group(1)}
+
+        if "sum" not in low and "minute" not in low:
+            for seg_pat, seg_val in (
+                (r"\b(?:is|are)\s+(?:an?\s+)?elderly(?:\s+customers?)?\b|\belderly\s+customers?\b", "ELDERLY"),
+                (r"\b(?:is|are)\s+(?:a\s+)?students?\b|\bstudent\s+customers?\b", "STUDENT"),
+                (r"\b(?:is|are)\s+salaried(?:\s+customers?)?\b|\bsalaried\s+customers?\b", "SALARIED"),
+                (r"\b(?:is|are)\s+(?:a\s+)?business\s+customers?\b|\bcustomer\s+(?:is|are)\s+(?:a\s+)?business\b", "BUSINESS"),
+                (r"\b(?:is|are)\s+(?:an?\s+)?expat[\s_]family(?:\s+customers?)?\b", "EXPAT_FAMILY"),
+                (r"\b(?:is|are)\s+(?:a\s+)?general\s+customers?\b", "GENERAL"),
+            ):
+                if re.search(seg_pat, low):
+                    return {"fact": "event.customer.segment", "op": "eq", "value": seg_val}
+
+            if re.search(r"\bcard\s+(?:was\s+|is\s+)?used\s+online\b|\bonline\s+card\s+payment\b", low):
+                return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
+            if re.search(r"\bcard\s+(?:was\s+|is\s+)?used\s+(?:at\s+)?(?:a\s+)?(?:point\s+of\s+sale|pos)\b|\b(?:at\s+a\s+)?point\s+of\s+sale\s+card\s+payment\b", low):
+                return {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
+
+        if ("never paid before" in low or "payee is new" in low or "new payee" in low) and "sum" not in low and "minute" not in low and "first_seen" not in low:
+            return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+        if "confirmed" in low and "fraud" in low:
+            return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
+        if ("sent by" in low or "over" in low or "via" in low) and any(r in low for r in ("rtgs", "npsb", "beftn", "internal")):
+            for rail in ("RTGS", "NPSB", "BEFTN", "INTERNAL"):
+                if re.search(rf"\b{rail.lower()}\b", low):
+                    return {"fact": "event.rail", "op": "eq", "value": rail}
+        if "from the customer's home" in low or "in the customer's home" in low:
+            return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
 
     # 1. is_missing: "<fact> is missing or null"
-    m = re.match(r"^(.*?)\s+is\s+(?:missing\s+or\s+null|missing|null)$", s, re.I)
+    m = re.match(r"^(.*?)\s+is\s+(?:missing\s+or\s+null|null\s+or\s+missing|missing|null)$", s, re.I)
     if m:
         fact = _resolve_fact(m.group(1), strings, parens)
         return {"fact": fact, "op": "is_missing", "value": None}
 
-    # 2. contains_any: "<fact> contains any of these, ignoring case: <list>"
+    # 2. contains_any: "<fact> contains any of these, ignoring case: <list>" (or empty list)
+    m = re.match(r"^(.*?)\s+contains\s+any\s+of\s+an\s+empty\s+list(?:\s+of\s+values)?(?:\s*,\s*which\s+is\s+never\s+true)?$", s, re.I)
+    if m:
+        fact = _resolve_fact(m.group(1), strings, parens)
+        return {"fact": fact, "op": "contains_any", "value": []}
+
     m = re.match(r"^(.*?)\s+contains\s+any\s+of\s+these\s*,?\s*ignoring\s+case\s*:\s*(.*)$", s, re.I)
     if m:
         fact = _resolve_fact(m.group(1), strings, parens)
@@ -772,43 +837,58 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
         vals = _parse_list_items(m.group(3), strings)
         return {"fact": fact, "op": op, "value": vals}
 
-    # 4. Numeric boundary operators (check longest/exact patterns first)
-    # "<fact> <N> [units] [ago] or more/less" or "at least/no more than/more than/less than <N>"
+    # 4. Numeric boundary operators (protect inner feature filters like "whose amount is at most 100")
+    inner_filters: list[str] = []
+
+    def _stash_inner(match: re.Match[str]) -> str:
+        idx = len(inner_filters)
+        inner_filters.append(match.group(0))
+        return f"__INNERFILT_{idx}__"
+
+    def _restore_inner(text: str) -> str:
+        return re.sub(r"__INNERFILT_(\d+)__", lambda mm: inner_filters[int(mm.group(1))], text)
+
+    s_num = re.sub(
+        r"\bwhose\s+(?:event\.)?amount\s+is\s+(?:at\s+least\s+10000|10000\s+or\s+more|at\s+most\s+100|no\s+more\s+than\s+100|100\s+or\s+less)\b",
+        _stash_inner,
+        s,
+        flags=re.I,
+    )
+
+    # "<fact> <N> [units] [ago] or more/less [ago]"
     # Note: "60 minutes ago or less" -> lte 60
     m = re.match(
-        r"^(.*?)\s+(?:is|was|equals?|has(?:\s+made|\s+already\s+sent|\s+already\s+made|\s+failed\s+to\s+log\s+in)?)?\s*(-?\d+)\s*(?:Taka|BDT|minutes?|mins?|days?|hours?|times?)?(?:\s+ago)?\s+or\s+(more|less)$",
-        s,
+        r"^(.*?)\s+(?:is|was|equals?|has(?:\s+made|\s+already\s+sent|\s+already\s+made|\s+failed\s+to\s+log\s+in)?)?\s*(-?\d+)\s*(?:Taka|BDT|minutes?|mins?|days?|hours?|times?)?(?:\s+ago)?\s+or\s+(more|less)(?:\s+ago)?$",
+        s_num,
         re.I,
     )
     if m:
-        subj, num_s, dir_w = m.group(1), m.group(2), m.group(3).lower()
-        # Preserve time unit phrase if subj doesn't have it (e.g. "SIM was swapped 60 minutes ago or less")
+        subj = _restore_inner(m.group(1))
+        num_s, dir_w = m.group(2), m.group(3).lower()
         op = "gte" if dir_w == "more" else "lte"
         fact = _resolve_fact(s, strings, parens) if ("ago" in s.lower() or "swapped" in subj.lower() or "reset" in subj.lower() or "device" in subj.lower() or "beneficiary" in subj.lower()) else _resolve_fact(subj, strings, parens)
         if fact == "__unknown__":
             fact = _resolve_fact(s, strings, parens)
         return {"fact": fact, "op": op, "value": int(num_s)}
 
-    # "at least N", "no more than N", "at most N", "more than N", "greater than N", "less than N"
     # Watch out for "in the W minutes before" appearing AFTER the threshold:
     # e.g. "the account has already sent 1 or more outgoing payments ... in the 10 minutes before this one"
     m = re.match(
         r"^(.*?)\s+(?:is|was|(?:already\s+(?:sent|made)|has\s+(?:already\s+)?(?:sent|made|failed(?:\s+to\s+log\s+in)?)))?\s*(-?\d+)\s+(?:Taka|BDT|minutes?|mins?|days?|hours?|times?)?\s*or\s+(more|less)\s+(.*)$",
-        s,
+        s_num,
         re.I,
     )
     if m:
         num_s, dir_w = m.group(2), m.group(3).lower()
         op = "gte" if dir_w == "more" else "lte"
-        # Pass the full phrase (without removing verbs like 'failed to log in') so _resolve_fact sees the event kind
-        fact = _resolve_fact(f"{m.group(1)} {m.group(4)}", strings, parens)
+        fact = _resolve_fact(_restore_inner(f"{m.group(1)} {m.group(4)}"), strings, parens)
         if fact == "__unknown__":
             fact = _resolve_fact(s, strings, parens)
         return {"fact": fact, "op": op, "value": int(num_s)}
 
     m = re.match(
         r"^(.*?)\s+(?:is|was|(?:already\s+(?:sent|made)|has\s+(?:already\s+)?(?:sent|made|failed(?:\s+to\s+log\s+in)?)))?\s*(at\s+least|no\s+more\s+than|at\s+most|more\s+than|greater\s+than|less\s+than)\s+(-?\d+)\s*(?:Taka|BDT|minutes?|mins?|days?|hours?|times?)?(?:\s+(.*))?$",
-        s,
+        s_num,
         re.I,
     )
     if m:
@@ -824,7 +904,7 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
             "less than": "lt",
         }
         op = op_map[re.sub(r"\s+", " ", phrase)]
-        fact = _resolve_fact(f"{m.group(1)} {tail}".strip(), strings, parens)
+        fact = _resolve_fact(_restore_inner(f"{m.group(1)} {tail}".strip()), strings, parens)
         if fact == "__unknown__":
             fact = _resolve_fact(s, strings, parens)
         return {"fact": fact, "op": op, "value": int(num_s)}

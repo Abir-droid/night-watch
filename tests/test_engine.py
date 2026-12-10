@@ -104,6 +104,9 @@ def test_validation_errors_and_no_seq_consumption() -> None:
             r = await c.post("/decide", json=[1, 2, 3])
             assert r.status_code == 400 and r.json() == {"error": "MALFORMED_JSON"}
 
+            r = await c.post("/decide", content=b'{"amount": NaN}')
+            assert r.status_code == 400 and r.json() == {"error": "MALFORMED_JSON"}
+
             # 2. UNKNOWN_SESSION
             r = await c.post("/decide", json=_transfer("S-NOPE", 2))
             assert r.status_code == 400 and r.json() == {"error": "UNKNOWN_SESSION"}

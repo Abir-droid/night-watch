@@ -33,6 +33,10 @@ ACK_BODY: dict[str, Any] = {
 }
 
 
+def _reject_json_constant(arg: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {arg}")
+
+
 def canonical_payload(obj: dict[str, Any]) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -163,7 +167,7 @@ class NightWatchEngine:
 
     async def handle_event(self, raw_body: bytes) -> tuple[int, dict[str, Any]]:
         try:
-            event = json.loads(raw_body)
+            event = json.loads(raw_body, parse_constant=_reject_json_constant)
         except Exception as exc:
             raise ValidationError(400, "MALFORMED_JSON") from exc
 

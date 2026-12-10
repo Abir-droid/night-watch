@@ -217,3 +217,86 @@ def test_various_features_mapping() -> None:
 def test_compilation_failure_returns_error() -> None:
     with pytest.raises(CompilationError):
         compile_rule_text(_rule("This is not a valid outcome rule."))
+
+
+def test_hidden_wording_edge_cases() -> None:
+    # 1. `not both A and B, and C` must NOT swallow C inside `not`
+    r1 = compile_rule_text(_rule(
+        'If it is not the case that both the customer\'s segment is "STUDENT" and the amount is more than 5000 Taka, '
+        'and it\'s a card payment, '
+        'then hold it for the analysts as card testing. Once matched, don\'t check any further rules.'
+    ))
+    assert r1.stop is True
+    assert r1.when == {
+        "all": [
+            {
+                "not": {
+                    "all": [
+                        {"fact": "event.customer.segment", "op": "eq", "value": "STUDENT"},
+                        {"fact": "event.amount", "op": "gt", "value": 5000},
+                    ]
+                }
+            },
+            {"fact": "event.type", "op": "eq", "value": "CARD_TXN"},
+        ]
+    }
+
+    # 2. Inner feature filters with outer "at least N" / "N or more"
+    r2 = compile_rule_text(_rule(
+        "If the number of earlier card payments of the same card whose amount is at most 100 "
+        "in the 10 minutes before this event is at least 3, "
+        "and the number of earlier transfers or MFS cash-outs of the same device whose amount is at least 10000 "
+        "in the 60 minutes before this event is 2 or more, "
+        "then decline it as card testing, and keep checking the rest."
+    ))
+    assert r2.when == {
+        "all": [
+            {"fact": "f.small_card_10m", "op": "gte", "value": 3},
+            {"fact": "f.dev_big_60m", "op": "gte", "value": 2},
+        ]
+    }
+
+    # 3. Plain-word enum shorthands & negation guards
+    r3 = compile_rule_text(_rule(
+        "If all of these: the customer is a student, the card was used online, "
+        "whether the event was made in the customer's home city equals false, "
+        "and the rail it was sent over is not equal to RTGS, "
+        "then hold it for the analysts as social engineering scam, and keep checking the rest."
+    ))
+    assert r3.when == {
+        "all": [
+            {"fact": "event.customer.segment", "op": "eq", "value": "STUDENT"},
+            {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"},
+            {"fact": "txn.geo_is_home", "op": "eq", "value": False},
+            {"fact": "event.rail", "op": "neq", "value": "RTGS"},
+        ]
+    }
+
+    # 4. Oxford comma in outgoing payments & case-sensitive enum list + lowercase next clause
+    r4 = compile_rule_text(_rule(
+        'If the rail is one of these: RTGS, NPSB and the number of outgoing payments '
+        '(transfers, MFS cash-outs, card payments, or bill payments) from the same account '
+        'in the 10 minutes before this one is 2 or more, '
+        'then decline it as mule activity, and don\'t check any further rules.'
+    ))
+    assert r4.when == {
+        "all": [
+            {"fact": "event.rail", "op": "in", "value": ["RTGS", "NPSB"]},
+            {"fact": "f.out_count_10m", "op": "gte", "value": 2},
+        ]
+    }
+
+    # 5. Empty contains_any & days since first paid & log in phrases
+    r5 = compile_rule_text(_rule(
+        "If the memo contains any of an empty list of values, which is never true, "
+        "or the customer failed to log in 10 minutes ago or less, "
+        "or how many days since the customer first paid this payee is 3 or less, "
+        "then approve it with no fraud reason, and keep checking the rest."
+    ))
+    assert r5.when == {
+        "any": [
+            {"fact": "event.memo", "op": "contains_any", "value": []},
+            {"fact": "f.mins_since_fail", "op": "lte", "value": 10},
+            {"fact": "counterparty.first_seen_days", "op": "lte", "value": 3},
+        ]
+    }
