@@ -20,6 +20,7 @@ def test_night_0_exact_match() -> None:
     night0_path = Path(__file__).resolve().parent.parent / "Night_Watch_Night_0.json"
     data = json.loads(night0_path.read_text(encoding="utf-8"))
     deliveries = data["deliveries"]
+    waves = data.get("waves", [])
 
     async def execute() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -32,21 +33,32 @@ def test_night_0_exact_match() -> None:
             while i < len(deliveries):
                 d = deliveries[i]
                 if d["wave"] == "ooo":
-                    # Group contiguous ooo wave with same block and send concurrently (staggered slightly)
+                    # Group contiguous ooo wave with same block and honor waves[block].order
                     block_id = d["block"]
                     wave_items = []
                     while i < len(deliveries) and deliveries[i]["wave"] == "ooo" and deliveries[i]["block"] == block_id:
                         wave_items.append(deliveries[i])
                         i += 1
 
+                    if block_id < len(waves) and waves[block_id].get("order"):
+                        by_seq = {item["event"]["seq"]: item for item in wave_items}
+                        ordered_items = [by_seq[s] for s in waves[block_id]["order"]]
+                    else:
+                        ordered_items = wave_items
+
+                    sent_order: list[int] = []
+
                     async def send_staggered(idx: int, item: dict) -> tuple[dict, httpx.Response]:
-                        await asyncio.sleep(idx * 0.02)
+                        await asyncio.sleep(idx * 0.03)
+                        sent_order.append(item["event"]["seq"])
                         res = await client.post("/decide", json=item["event"])
                         return item, res
 
                     results = await asyncio.gather(
-                        *(send_staggered(idx, item) for idx, item in enumerate(wave_items))
+                        *(send_staggered(idx, item) for idx, item in enumerate(ordered_items))
                     )
+                    if block_id < len(waves) and waves[block_id].get("order"):
+                        assert sent_order == waves[block_id]["order"]
                     for item, res in results:
                         _assert_delivery(item, res)
                 else:

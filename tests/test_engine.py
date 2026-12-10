@@ -430,3 +430,116 @@ def test_features_computation_and_windows() -> None:
             assert "account.balance" not in b4["facts"]
 
     _run(execute())
+
+
+def test_regression_boundary_decisions_small_card_dev_big_and_merchant_fields() -> None:
+    rules = [
+        {
+            "id": "R-SMALL-CARD",
+            "priority": 10,
+            "enabled": True,
+            "text": (
+                "If the number of earlier card payments on the same card of 100 Taka or less "
+                "in the 10 minutes before this one is at least 2, "
+                "then decline it as card testing, and don't check any further rules."
+            ),
+        },
+        {
+            "id": "R-DEV-BIG",
+            "priority": 20,
+            "enabled": True,
+            "text": (
+                "If the number of earlier transfers or MFS cash-outs on the same device of 10000 Taka or more "
+                "in the 60 minutes before this one is at least 2, "
+                "then hold it for the analysts as mule activity, and keep checking the rest."
+            ),
+        },
+        {
+            "id": "R-MERCH",
+            "priority": 30,
+            "enabled": True,
+            "text": (
+                'If both the merchant country for this card payment is "BD" '
+                'and the merchant category for this card payment is "GAMBLING", '
+                "then decline it as card testing, and don't check any further rules."
+            ),
+        },
+    ]
+
+    def _card(seq: int, ts: str, amount: int, category: str = "GROCERY", country: str = "BD") -> dict[str, Any]:
+        return {
+            "session_id": "S-REG",
+            "seq": seq,
+            "type": "CARD_TXN",
+            "ts": ts,
+            "received_at": ts,
+            "customer": _cust("C-1"),
+            "account_id": "A-1",
+            "amount": amount,
+            "card_id": "CARD-99",
+            "merchant": {"id": "M-1", "category": category, "country": country},
+            "entry_mode": "ONLINE",
+        }
+
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            await c.post(
+                "/decide",
+                json=_start_event(
+                    "S-REG",
+                    rules=rules,
+                    accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    hold_cap=5,
+                ),
+            )
+
+            # 2 small card payments of 100 and 50 (boundary: 100 counts, 101 does not)
+            r2 = await c.post("/decide", json=_card(2, "2026-12-10T22:00:00+06:00", 100))
+            assert r2.json()["decision"] == "APPROVE"
+            assert r2.json()["facts"]["f.small_card_10m"] == 0
+
+            r3 = await c.post("/decide", json=_card(3, "2026-12-10T22:05:00+06:00", 101))
+            assert r3.json()["decision"] == "APPROVE"
+            assert r3.json()["facts"]["f.small_card_10m"] == 1
+
+            r4 = await c.post("/decide", json=_card(4, "2026-12-10T22:06:00+06:00", 100))
+            assert r4.json()["decision"] == "APPROVE"
+            assert r4.json()["facts"]["f.small_card_10m"] == 1
+
+            # seq=5 at +10m (22:10:00): both seq=2 (22:00:00, inclusive!) and seq=4 (22:06:00) count -> 2 -> DECLINE
+            r5 = await c.post("/decide", json=_card(5, "2026-12-10T22:10:00+06:00", 5000))
+            b5 = r5.json()
+            assert b5["decision"] == "DECLINE"
+            assert b5["matched_rules"] == ["R-SMALL-CARD"]
+            assert b5["reason_codes"] == ["CARD_TESTING"]
+            assert b5["facts"]["f.small_card_10m"] == 2
+
+            # Merchant country "BD" + category "GAMBLING" (when small_card_10m < 2 at 22:25:00) -> DECLINE by R-MERCH
+            r6 = await c.post("/decide", json=_card(6, "2026-12-10T22:25:00+06:00", 500, category="GAMBLING", country="BD"))
+            b6 = r6.json()
+            assert b6["decision"] == "DECLINE"
+            assert b6["matched_rules"] == ["R-MERCH"]
+
+            # 2 device events >= 10000 (10000 boundary + MFS_CASHOUT 15000) -> 3rd triggers R-DEV-BIG HOLD
+            r7 = await c.post("/decide", json=_transfer("S-REG", 7, ts="2026-12-10T22:30:00+06:00", amount=10000))
+            assert r7.json()["decision"] == "APPROVE"
+            assert r7.json()["facts"]["f.dev_big_60m"] == 0
+
+            # 9999 should NOT count
+            r8 = await c.post("/decide", json=_transfer("S-REG", 8, ts="2026-12-10T22:35:00+06:00", amount=9999))
+            assert r8.json()["decision"] == "APPROVE"
+            assert r8.json()["facts"]["f.dev_big_60m"] == 1
+
+            r9 = await c.post("/decide", json=_transfer("S-REG", 9, ts="2026-12-10T22:40:00+06:00", amount=12000))
+            assert r9.json()["decision"] == "APPROVE"
+            assert r9.json()["facts"]["f.dev_big_60m"] == 1
+
+            r10 = await c.post("/decide", json=_transfer("S-REG", 10, ts="2026-12-10T22:50:00+06:00", amount=500))
+            b10 = r10.json()
+            assert b10["decision"] == "HOLD"
+            assert b10["matched_rules"] == ["R-DEV-BIG"]
+            assert b10["reason_codes"] == ["MULE_ACTIVITY"]
+            assert b10["facts"]["f.dev_big_60m"] == 2
+
+    _run(execute())

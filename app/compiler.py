@@ -685,6 +685,19 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
     # 5. Event fields
     if "event type" in s or "type of event" in s or "type of the event" in s:
         return "event.type"
+    # Strip contextual event-type qualifiers (e.g. "... for this card payment") so
+    # specific field names like merchant/country/account don't collide with "card"/"salary"/etc.
+    s = re.sub(
+        r"\b(?:for|of|on|in)\s+(?:this|the)\s+(?:"
+        r"card\s+payment|mfs\s+cash-?out|transfer|bill\s+payment|"
+        r"salary\s+credit|incoming\s+remittance|login|password\s+reset|"
+        r"device\s+change|beneficiary\s+add|analyst\s+verdict"
+        r")\b",
+        "",
+        s,
+    ).strip()
+    s = re.sub(r"\s+", " ", s)
+
     if "average monthly" in s or "monthly average" in s:
         return "event.customer.avg_monthly_out"
     if "account age" in s or "days since the account was opened" in s or "account was opened" in s:
@@ -697,7 +710,7 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "event.customer.segment"
     if "home city" in s or "home district" in s or "usual city" in s or "usual district" in s or "home geo" in s:
         return "event.customer.home_geo"
-    if "customer's id" in s or "customer id" in s:
+    if "customer's id" in s or "customer id" in s or s in ("customer", "the customer"):
         return "event.customer.id"
     if "amount" in s:
         return "event.amount"
@@ -727,28 +740,28 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
             return "event.counterparty.name"
         if "account" in s:
             return "event.counterparty.account_id"
-    if "agent" in s:
-        return "event.agent_id"
-    if "entry mode" in s or "how the card was used" in s:
-        return "event.entry_mode"
-    if "card" in s:
-        return "event.card_id"
     if "merchant" in s:
         if "category" in s or "sells" in s:
             return "event.merchant.category"
         if "country" in s:
             return "event.merchant.country"
         return "event.merchant.id"
+    if "entry mode" in s or "how the card was used" in s:
+        return "event.entry_mode"
     if "biller" in s or "kind of bill" in s or "type of bill" in s:
         return "event.biller_category"
     if "source country" in s or "remittance came from" in s:
         return "event.source_country"
-    if "salary" in s or "who paid the salary" in s:
+    if "own account" in s or "account id" in s or "source account" in s or s in ("account", "the account", "customer's account", "the customer's account"):
+        return "event.account_id"
+    if "agent" in s:
+        return "event.agent_id"
+    if "card" in s:
+        return "event.card_id"
+    if "salary" in s or "who paid the salary" in s or s in ("source", "the source"):
         return "event.source"
     if "login worked" in s or "login succeeded" in s or "whether the login" in s:
         return "event.success"
-    if "own account" in s or "account id" in s or "source account" in s:
-        return "event.account_id"
     if "verdict" in s:
         return "event.verdict"
     if "ref_seq" in s or "referenced" in s:
@@ -854,8 +867,21 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
     def _restore_inner(text: str) -> str:
         return re.sub(r"__INNERFILT_(\d+)__", lambda mm: inner_filters[int(mm.group(1))], text)
 
+    # Protect inner feature amount-threshold filters (only when followed by a window or outer comparison)
+    inner_thresh = (
+        r"(?:at\s+least\s+10000(?:\s+(?:Taka|BDT))?|"
+        r"10000(?:\s+(?:Taka|BDT))?\s+or\s+more|"
+        r"at\s+most\s+100(?:\s+(?:Taka|BDT))?|"
+        r"no\s+more\s+than\s+100(?:\s+(?:Taka|BDT))?|"
+        r"100(?:\s+(?:Taka|BDT))?\s+or\s+less)"
+    )
+    inner_prefix = r"(?:whose\s+(?:event\.)?amount\s+is|of|with\s+(?:an?\s+)?amount(?:\s+of|\s+is)?)"
     s_num = re.sub(
-        r"\bwhose\s+(?:event\.)?amount\s+is\s+(?:at\s+least\s+10000|10000\s+or\s+more|at\s+most\s+100|no\s+more\s+than\s+100|100\s+or\s+less)\b",
+        rf"\b(?:{inner_prefix}\s+)?{inner_thresh}\b(?=.*\b(?:"
+        r"in\s+the\s+\d+\s+minutes?|is|was|equals?|"
+        r"at\s+least|at\s+most|no\s+more\s+than|more\s+than|greater\s+than|less\s+than|"
+        r"-?\d+(?:\s+\w+)?\s+or\s+(?:more|less)"
+        r")\b)",
         _stash_inner,
         s,
         flags=re.I,

@@ -321,3 +321,49 @@ def test_beneficiary_entry_mode_and_plain_enum_lists() -> None:
             {"fact": "event.customer.segment", "op": "in", "value": ["ELDERLY", "STUDENT"]},
         ]
     }
+
+
+def test_inner_feature_filters_without_whose_and_card_payment_fields() -> None:
+    r1 = compile_rule_text(_rule(
+        "The number of earlier card payments on the same card of 100 Taka or less "
+        "in the 10 minutes before this one is at least 2, so decline it as card testing, "
+        "and don't check any further rules."
+    ))
+    assert r1.when == {"fact": "f.small_card_10m", "op": "gte", "value": 2}
+    assert r1.decision == "DECLINE"
+    assert r1.reason == "CARD_TESTING"
+    assert r1.stop is True
+
+    r2 = compile_rule_text(_rule(
+        "The number of earlier transfers or MFS cash-outs on the same device of 10000 Taka or more "
+        "in the 60 minutes before this one is at least 2, so hold it for the analysts as mule activity, "
+        "and keep checking the rest."
+    ))
+    assert r2.when == {"fact": "f.dev_big_60m", "op": "gte", "value": 2}
+    assert r2.decision == "HOLD"
+    assert r2.reason == "MULE_ACTIVITY"
+    assert r2.stop is False
+
+    r3 = compile_rule_text(_rule(
+        'If both the merchant country for this card payment is "BD" '
+        'and the merchant category for this card payment is "GAMBLING", '
+        "then decline it as card testing, and don't check any further rules."
+    ))
+    assert r3.when == {
+        "all": [
+            {"fact": "event.merchant.country", "op": "eq", "value": "BD"},
+            {"fact": "event.merchant.category", "op": "eq", "value": "GAMBLING"},
+        ]
+    }
+
+    # Ensure standalone event.amount rules with 100 / 10000 still compile normally
+    r4 = compile_rule_text(_rule(
+        "If the amount is 100 Taka or less or the amount is 10000 Taka or more, "
+        "then hold it for the analysts as card testing, and keep checking the rest."
+    ))
+    assert r4.when == {
+        "any": [
+            {"fact": "event.amount", "op": "lte", "value": 100},
+            {"fact": "event.amount", "op": "gte", "value": 10000},
+        ]
+    }
