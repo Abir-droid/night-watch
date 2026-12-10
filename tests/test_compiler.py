@@ -367,3 +367,41 @@ def test_inner_feature_filters_without_whose_and_card_payment_fields() -> None:
             {"fact": "event.amount", "op": "gte", "value": 10000},
         ]
     }
+
+
+def test_unknown_device_risk_score_is_missing() -> None:
+    r = compile_rule_text(_rule(
+        "If the device risk score is missing or null, "
+        "then hold it for the analysts as an account takeover, and keep checking the rest."
+    ))
+    assert r.when["fact"] not in ("event.device_id", "event.old_device_id", "event.new_device_id")
+    assert r.when == {"fact": "__unknown__", "op": "is_missing", "value": None}
+    assert eval_condition(r.when, {}) is True
+    assert eval_condition(r.when, {"event.device_id": "D-1"}) is True
+
+
+def test_during_previous_45_minutes_failed_logins() -> None:
+    r = compile_rule_text(_rule(
+        "If the number of failed logins by this customer during the previous 45 minutes is at least 2, "
+        "then hold it for the analysts as an account takeover, and keep checking the rest."
+    ))
+    assert r.when == {"fact": "f.failed_logins_45m", "op": "gte", "value": 2}
+
+
+def test_event_type_plain_list_transfer_or_card_payment() -> None:
+    r = compile_rule_text(_rule(
+        "If the event type is one of these: a transfer or a card payment, "
+        "then hold it for the analysts as card testing, and keep checking the rest."
+    ))
+    assert r.when == {"fact": "event.type", "op": "in", "value": ["TRANSFER", "CARD_TXN"]}
+
+
+def test_curly_apostrophe_stop_and_preserve_quoted_literals() -> None:
+    r = compile_rule_text(_rule(
+        'If the memo equals "don\u2019t touch \u2018this\u2019", '
+        "then decline it as a social engineering scam, and don\u2019t check any further rules."
+    ))
+    assert r.stop is True
+    assert r.when == {"fact": "event.memo", "op": "eq", "value": "don\u2019t touch \u2018this\u2019"}
+    assert eval_condition(r.when, {"event.memo": "don\u2019t touch \u2018this\u2019"}) is True
+    assert eval_condition(r.when, {"event.memo": "don't touch 'this'"}) is False

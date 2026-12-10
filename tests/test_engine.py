@@ -543,3 +543,110 @@ def test_regression_boundary_decisions_small_card_dev_big_and_merchant_fields() 
             assert b10["facts"]["f.dev_big_60m"] == 2
 
     _run(execute())
+
+
+def test_regression_4_issues_end_to_end() -> None:
+    def _login(session_id: str, seq: int, ts: str, success: bool) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "seq": seq,
+            "type": "LOGIN",
+            "ts": ts,
+            "received_at": ts,
+            "customer": _cust("C-1"),
+            "device_id": "D-1",
+            "geo": "Dhaka",
+            "success": success,
+        }
+
+    # 1 & 2: device risk score is missing or null (true) + failed logins during previous 45m >= 2
+    rules_login = [
+        {
+            "id": "R-DEV-RISK",
+            "priority": 10,
+            "enabled": True,
+            "text": (
+                "If all of these: "
+                "the device risk score is missing or null, "
+                "and the number of failed logins by this customer during the previous 45 minutes is at least 2, "
+                "then decline it as an account takeover, and don\u2019t check any further rules."
+            ),
+        },
+    ]
+
+    # 3 & 4: event type in ["TRANSFER", "CARD_TXN"] + curly apostrophe inside quoted literal
+    rules_types = [
+        {
+            "id": "R-TYPES",
+            "priority": 10,
+            "enabled": True,
+            "text": (
+                "If the event type is one of these: a transfer or a card payment, "
+                "then hold it for the analysts as card testing, and don\u2019t check any further rules."
+            ),
+        },
+    ]
+
+    async def execute() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            # Session A: 1 login outside 45m window (22:00), 2 logins inside 45m window (22:20, 22:40) before 23:00
+            await c.post(
+                "/decide",
+                json=_start_event(
+                    "S-REG4-A",
+                    rules=rules_login,
+                    accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                ),
+            )
+            await c.post("/decide", json=_login("S-REG4-A", 2, "2026-12-10T22:00:00+06:00", False))
+            await c.post("/decide", json=_login("S-REG4-A", 3, "2026-12-10T22:20:00+06:00", False))
+
+            # At 22:40:00 -> 2 failed logins in previous 45m (22:00 and 22:20) -> DECLINE
+            r4 = await c.post("/decide", json=_transfer("S-REG4-A", 4, ts="2026-12-10T22:40:00+06:00", amount=500))
+            b4 = r4.json()
+            assert b4["decision"] == "DECLINE"
+            assert b4["facts"] == {"f.failed_logins_45m": 2}
+
+            # At 23:00:00 (after adding another failed login at 22:50:00, while 22:00 is outside [22:15, 23:00]) -> still 2 -> DECLINE
+            await c.post("/decide", json=_login("S-REG4-A", 5, "2026-12-10T22:50:00+06:00", False))
+            r6 = await c.post("/decide", json=_transfer("S-REG4-A", 6, ts="2026-12-10T23:00:00+06:00", amount=500))
+            b6 = r6.json()
+            assert b6["decision"] == "DECLINE"
+            assert b6["facts"] == {"f.failed_logins_45m": 2}
+
+            # At 23:06:00 -> only 22:50:00 is inside [22:21, 23:06] (1 inside, 2 outside) -> APPROVE
+            r7 = await c.post("/decide", json=_transfer("S-REG4-A", 7, ts="2026-12-10T23:06:00+06:00", amount=500))
+            b7 = r7.json()
+            assert b7["decision"] == "APPROVE"
+            assert b7["facts"] == {"f.failed_logins_45m": 1}
+
+            # Session B: TRANSFER -> HOLD, CARD_TXN -> HOLD, BILL_PAY -> APPROVE
+            await c.post(
+                "/decide",
+                json=_start_event(
+                    "S-REG4-B",
+                    rules=rules_types,
+                    accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                    hold_cap=5,
+                ),
+            )
+            rt = await c.post("/decide", json=_transfer("S-REG4-B", 2, amount=500))
+            assert rt.json()["decision"] == "HOLD"
+
+            rc = await c.post("/decide", json={
+                "session_id": "S-REG4-B", "seq": 3, "type": "CARD_TXN",
+                "ts": "2026-12-10T22:06:00+06:00", "received_at": "2026-12-10T22:06:00+06:00",
+                "customer": _cust("C-1"), "account_id": "A-1", "amount": 500, "card_id": "CARD-1",
+                "merchant": {"id": "M-1", "category": "GROCERY", "country": "BD"}, "entry_mode": "ONLINE",
+            })
+            assert rc.json()["decision"] == "HOLD"
+
+            rb = await c.post("/decide", json={
+                "session_id": "S-REG4-B", "seq": 4, "type": "BILL_PAY",
+                "ts": "2026-12-10T22:07:00+06:00", "received_at": "2026-12-10T22:07:00+06:00",
+                "customer": _cust("C-1"), "account_id": "A-1", "amount": 500, "biller_category": "ELECTRICITY",
+            })
+            assert rb.json()["decision"] == "APPROVE"
+
+    _run(execute())

@@ -230,10 +230,10 @@ def _protect_intra_leaf(s: str) -> tuple[str, dict[str, str]]:
         r"business(?:\s+customers?)?|general(?:\s+customers?)?|"
         r"online|point\s+of\s+sale|60\s+or\s+(?:more|older)|"
         r"device\s+changes?|sim\s+swaps?|password\s+resets?|beneficiary\s+adds?|"
-        r"mfs\s+cash-?outs?|card\s+payments?|bill\s+payments?|salary\s+credits?|"
-        r"incoming\s+remittances?|analyst\s+verdicts?"
+        r"transfers?|logins?|mfs\s+cash-?outs?|card\s+payments?|bill\s+payments?|"
+        r"salary\s+credits?|incoming\s+remittances?|analyst\s+verdicts?"
     )
-    list_item_pat = rf"(?:(?:(?:the\s+)?(?:string|number)\s+)?(?:__STR_\d+__|-?\d+)|true|false|null|{enum_alt}|{plain_enum_alt})"
+    list_item_pat = rf"(?:(?:(?:the\s+)?(?:string|number)\s+)?(?:__STR_\d+__|-?\d+)|true|false|null|{enum_alt}|(?:(?:a|an|the)\s+)?(?:{plain_enum_alt}))"
     list_seq_pat = rf"{list_item_pat}(?:\s*(?:,|\bor\b|\band\b)\s*{list_item_pat})*"
 
     s = re.sub(
@@ -517,12 +517,13 @@ def _parse_list_items(raw: str, strings: list[str]) -> list[Any]:
 
 
 def _extract_window_mins(s: str) -> int | None:
-    m = re.search(r"\bin\s+the\s+(\d+)\s+minutes?\s+before\b", s, re.I)
+    m = re.search(
+        r"\b(?:in|during|over|for|within)\s+the\s+(?:(?:last|past|previous|preceding)\s+)?(\d+)\s+minutes?(?:\s+(?:before|prior))?\b",
+        s,
+        re.I,
+    )
     if m:
         return int(m.group(1))
-    m2 = re.search(r"\bin\s+the\s+(?:last|past)\s+(\d+)\s+minutes?\b", s, re.I)
-    if m2:
-        return int(m2.group(1))
     return None
 
 
@@ -683,6 +684,9 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "counterparty.confirmed_fraud"
 
     # 5. Event fields
+    # Reject undefined/unknown metric nouns (never map "device risk score", "card brand", etc. to IDs)
+    if re.search(r"\b(?:risk|score|trust|reputation|velocity|anomaly|ip\s+address|fingerprint|model|brand|tier|rating)\b", s):
+        return "__unknown__"
     if "event type" in s or "type of event" in s or "type of the event" in s:
         return "event.type"
     # Strip contextual event-type qualifiers (e.g. "... for this card payment") so
@@ -720,7 +724,14 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "event.old_device_id"
     if "new device" in s or "device after the change" in s:
         return "event.new_device_id"
-    if "device" in s:
+    if (
+        "device id" in s
+        or "device used" in s
+        or "used device" in s
+        or "device from which" in s
+        or "device on which" in s
+        or re.fullmatch(r"(?:the\s+|this\s+|customer(?:'s)?\s+)?device(?:'s\s+id)?", s)
+    ):
         return "event.device_id"
     if "city" in s or "district" in s or "geo" in s or "location" in s or "where this event" in s:
         return "event.geo"
@@ -756,7 +767,14 @@ def _resolve_fact(subject_raw: str, strings: list[str], parens: list[str]) -> st
         return "event.account_id"
     if "agent" in s:
         return "event.agent_id"
-    if "card" in s:
+    if (
+        "card id" in s
+        or "card used" in s
+        or "used card" in s
+        or "card from which" in s
+        or "card on which" in s
+        or re.fullmatch(r"(?:the\s+|this\s+|customer(?:'s)?\s+)?card(?:'s\s+id)?", s)
+    ):
         return "event.card_id"
     if "salary" in s or "who paid the salary" in s or s in ("source", "the source"):
         return "event.source"
@@ -989,6 +1007,9 @@ def compile_rule_text(rule_obj: dict[str, Any]) -> CompiledRule:
     text = rule_obj["text"]
 
     masked, strings, parens = _mask_quotes_and_parens(text)
+    # Normalize curly apostrophes outside double-quoted string literals so quoted values stay exact
+    masked = masked.replace("\u2019", "'").replace("\u2018", "'")
+    parens = [p.replace("\u2019", "'").replace("\u2018", "'") for p in parens]
     decision, reason, freeze, stop, cond_text = _extract_outcome_and_condition(masked)
     protected, protections = _protect_intra_leaf(cond_text)
     tokens = _tokenize_cond(protected)
