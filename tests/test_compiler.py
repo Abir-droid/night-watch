@@ -423,3 +423,23 @@ def test_card_inner_amount_cutoff_100_vs_200_vs_1000() -> None:
         ))
         assert r_unsup.when == {"fact": "__unknown__", "op": "gte", "value": 2}
         assert eval_condition(r_unsup.when, {"f.card_count_10m": 5, "f.small_card_10m": 5}) is False
+
+
+def test_plain_verb_shorthands_pos_remittance_rail_salary() -> None:
+    r = compile_rule_text(_rule(
+        'If all of these: the card payment was at a point of sale, '
+        'the incoming remittance came from "UAE", '
+        'the salary was paid by "ACME", '
+        'the merchant sells "GROCERY", '
+        'and the transfer is INTERNAL, '
+        'then approve it with no fraud reason, and keep checking the rest.'
+    ))
+    assert r.when == {
+        "all": [
+            {"fact": "event.entry_mode", "op": "eq", "value": "POS"},
+            {"fact": "event.source_country", "op": "eq", "value": "UAE"},
+            {"fact": "event.source", "op": "eq", "value": "ACME"},
+            {"fact": "event.merchant.category", "op": "eq", "value": "GROCERY"},
+            {"fact": "event.rail", "op": "eq", "value": "INTERNAL"},
+        ]
+    }

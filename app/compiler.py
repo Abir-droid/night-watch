@@ -898,16 +898,30 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
                 if re.search(seg_pat, low):
                     return {"fact": "event.customer.segment", "op": "eq", "value": seg_val}
 
-            if re.search(r"\bcard\s+(?:was\s+|is\s+)?used\s+online\b|\bonline\s+card\s+payment\b", low):
+            if re.search(
+                r"\bcard\s+(?:was\s+|is\s+)?used\s+online\b|\bonline\s+card\s+payment\b"
+                r"|\bcard\s+payment\s+(?:was\s+|is\s+)?(?:made\s+)?online\b",
+                low,
+            ):
                 return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
-            if re.search(r"\bcard\s+(?:was\s+|is\s+)?used\s+(?:at\s+)?(?:a\s+)?(?:point\s+of\s+sale|pos)\b|\b(?:at\s+a\s+)?point\s+of\s+sale\s+card\s+payment\b", low):
+            if re.search(
+                r"\bcard\s+(?:was\s+|is\s+)?used\s+(?:at\s+)?(?:a\s+)?(?:point\s+of\s+sale|pos)\b"
+                r"|\b(?:at\s+a\s+)?point\s+of\s+sale\s+card\s+payment\b"
+                r"|\bcard\s+payment\s+(?:was\s+|is\s+)?(?:made\s+)?(?:at\s+)?(?:a\s+)?(?:point\s+of\s+sale|pos)\b",
+                low,
+            ):
                 return {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
 
         if ("never paid before" in low or "payee is new" in low or "new payee" in low) and "sum" not in low and "minute" not in low and "first_seen" not in low:
             return {"fact": "counterparty.is_new", "op": "eq", "value": True}
         if "confirmed" in low and "fraud" in low:
             return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
-        if ("sent by" in low or "over" in low or "via" in low) and any(r in low for r in ("rtgs", "npsb", "beftn", "internal")):
+        if (
+            "sent by" in low
+            or "over" in low
+            or "via" in low
+            or re.search(r"\b(?:transfer|it|this(?:\s+event)?)\s+(?:is|was)\s+(?:an?\s+)?(?:rtgs|npsb|beftn|internal)\b", low)
+        ) and any(r in low for r in ("rtgs", "npsb", "beftn", "internal")):
             for rail in ("RTGS", "NPSB", "BEFTN", "INTERNAL"):
                 if re.search(rf"\b{rail.lower()}\b", low):
                     return {"fact": "event.rail", "op": "eq", "value": rail}
@@ -1039,11 +1053,21 @@ def compile_leaf(leaf_raw: str, strings: list[str], parens: list[str]) -> dict[s
         val = _parse_typed_value(m.group(2), strings)
         return {"fact": fact, "op": "eq", "value": val}
 
-    # Special plain-English boolean/enum clauses (no explicit "equals")
+    # Special plain-English boolean/enum/verb clauses (no explicit "equals")
     if "login failed" in low or "failed to log in" in low:
         return {"fact": "event.success", "op": "eq", "value": False}
     if "login succeeded" in low or "login worked" in low:
         return {"fact": "event.success", "op": "eq", "value": True}
+
+    m_verb = re.match(r"^(?:the\s+)?(?:incoming\s+)?remittance\s+came\s+from\s+(.*)$", s, re.I)
+    if m_verb:
+        return {"fact": "event.source_country", "op": "eq", "value": _parse_typed_value(m_verb.group(1), strings)}
+    m_verb = re.match(r"^(?:the\s+)?salary\s+(?:was\s+)?paid\s+by\s+(.*)$", s, re.I)
+    if m_verb:
+        return {"fact": "event.source", "op": "eq", "value": _parse_typed_value(m_verb.group(1), strings)}
+    m_verb = re.match(r"^(?:the\s+)?merchant\s+sells\s+(.*)$", s, re.I)
+    if m_verb:
+        return {"fact": "event.merchant.category", "op": "eq", "value": _parse_typed_value(m_verb.group(1), strings)}
 
     # Generic "<fact> is/was <value>" (greedy LHS so subjects containing "was", like
     # "how the card was used" or "where this event was made", split on the final verb)
